@@ -2,7 +2,7 @@
 
 from io import BytesIO
 
-from pypdf import PdfWriter
+from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 import pytest
 
@@ -13,9 +13,21 @@ from services.personal_library import (
 )
 
 
-def text_pdf(text):
+@pytest.fixture(autouse=True)
+def fast_pdf_parser(monkeypatch):
+    """Keep storage tests fast; exercise the Docling worker separately."""
+    from services import personal_library
+
+    def parse(pdf_bytes, page_count):
+        pages = [page.extract_text() or "" for page in PdfReader(BytesIO(pdf_bytes)).pages]
+        assert len(pages) == page_count
+        return pages
+
+    monkeypatch.setattr(personal_library, "_parse_pdf_pages", parse)
+
+
+def text_pdf(*texts):
     writer = PdfWriter()
-    page = writer.add_blank_page(width=612, height=792)
     font = DictionaryObject({
         NameObject("/Type"): NameObject("/Font"),
         NameObject("/Subtype"): NameObject("/Type1"),
@@ -24,10 +36,12 @@ def text_pdf(text):
     resources = DictionaryObject({
         NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)})
     })
-    page[NameObject("/Resources")] = resources
-    stream = DecodedStreamObject()
-    stream.set_data(f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode("ascii"))
-    page[NameObject("/Contents")] = writer._add_object(stream)
+    for text in texts:
+        page = writer.add_blank_page(width=612, height=792)
+        page[NameObject("/Resources")] = resources
+        stream = DecodedStreamObject()
+        stream.set_data(f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode("ascii"))
+        page[NameObject("/Contents")] = writer._add_object(stream)
     buffer = BytesIO()
     writer.write(buffer)
     return buffer.getvalue()
@@ -69,3 +83,38 @@ def test_scanned_and_invalid_pdfs_do_not_enter_library(tmp_path):
         writer.write(buffer)
         add_pdf("blank.pdf", buffer.getvalue(), root=tmp_path)
     assert list_documents(tmp_path) == []
+
+
+def test_model_names_retrieve_complete_datasheet_pages(tmp_path):
+    pdf = text_pdf(
+        "CST280M6-20 rated power 280 W efficiency 17.21 percent dimensions 1640x992x35mm "
+        + "marketing words " * 130,
+        "CST320M6-60H rated power 320 W efficiency 19.0 percent dimensions 1684x1002x35mm "
+        + "marketing words " * 130,
+    )
+    add_pdf("panels.pdf", pdf, root=tmp_path)
+    hits = search_documents(
+        "Compare CST280M6-20 with CST320M6-60H for maize agrivoltaics",
+        n_results=2, root=tmp_path,
+    )
+    assert [hit["metadata"]["page"] for hit in hits] == [1, 2]
+    assert "280 W efficiency 17.21" in hits[0]["text"]
+    assert "320 W efficiency 19.0" in hits[1]["text"]
+    assert "marketing words" in hits[0]["text"]
+
+
+def test_datasheet_table_survives_indexing_and_retrieval(tmp_path, monkeypatch):
+    from services import personal_library
+
+    table = (
+        "# CST280M6-20\n\n"
+        "| Parameter | Value |\n| --- | --- |\n"
+        "| Maximum power | 280 W |\n| Efficiency | 17.21% |\n"
+        "| Dimensions | 1640 x 992 x 35 mm |"
+    )
+    monkeypatch.setattr(personal_library, "_parse_pdf_pages", lambda *_: [table])
+    add_pdf("panel.pdf", text_pdf("dummy"), root=tmp_path)
+    hits = search_documents("CST280M6-20 efficiency and dimensions", root=tmp_path)
+    assert len(hits) == 1
+    assert "| Efficiency | 17.21% |" in hits[0]["text"]
+    assert "| Dimensions | 1640 x 992 x 35 mm |" in hits[0]["text"]

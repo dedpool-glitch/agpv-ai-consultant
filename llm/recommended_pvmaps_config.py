@@ -15,6 +15,7 @@ def generate_recommended_pvmaps_config(
     current_pvmaps_state=None,
     latest_user_message=None,
     retrieved_context=None,
+    run_context=None,
 ):
     schema_text = json.dumps(PVMAPS_FIELD_SCHEMA, indent=2)
     context_text = format_retrieved_context(retrieved_context)
@@ -29,6 +30,7 @@ def generate_recommended_pvmaps_config(
                 f"Conversation history:\n{json.dumps(conversation_history, indent=2)}\n\n"
                 f"Current PVMAPS state:\n{json.dumps(current_pvmaps_state, indent=2)}\n\n"
                 f"Latest user message:\n{json.dumps(latest_user_message)}\n\n"
+                f"Run context:\n{json.dumps(run_context or {}, indent=2)}\n\n"
                 f"Relevant research context:\n{context_text}\n\n"
                 f"Allowed field schema:\n{schema_text}\n\n"
                 "Generate a recommended PVMAPS setup. Only change an already-set field if the "

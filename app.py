@@ -79,7 +79,7 @@ from ui.simulation_comparison import distinct_solar_runs, render_simulation_comp
 from ui.simulation_export import render_simulation_exports
 from ui.conversation_export import render_conversation_export
 from ui.crop_visualization import render_crop_with_pv
-from ui.crop_comparison import render_crop_comparison
+from ui.crop_comparison import crop_runs, render_crop_comparison
 from ui.personal_library import render_personal_library, render_retrieved_sources
 from services.personal_library import search_documents
 
@@ -271,6 +271,13 @@ def show_trace_dialog():
     render_trace_details()
 
 
+@st.dialog("Compare estimates", width="large")
+def show_comparison_dialog():
+    runs = st.session_state.get(SESSION_KEY_PVMAPS_RUNS, [])
+    render_simulation_comparison(distinct_solar_runs(runs))
+    render_crop_comparison(runs, "guided")
+
+
 def retrieve_personal_context(query):
     try:
         chunks = search_documents(query, n_results=3)
@@ -296,14 +303,12 @@ def retrieve_personal_context(query):
 def render_workspace_header(mode, location_context=None):
     """Keep mode, site, and library controls together below the app title."""
     st.title(APP_TITLE)
-    # One control per concept, and the control is its own label: a mode toggle,
-    # a site chip, and the library chip. Session context (mode, site) sits on
-    # the left; the library tool sits alone on the right. Every item here is a
-    # content-width widget -- no bare text elements, which stretch to fill the
-    # row and push neighbors apart.
-    left_column, right_column = st.columns([8, 1.7], gap="small", vertical_alignment="center")
+    # Keep session context on the left and optional tools outside the chat on the right.
+    left_column, right_column = st.columns([7, 2.7], gap="small", vertical_alignment="center")
     toolbar = left_column.container(horizontal=True, gap="small", vertical_alignment="center")
-    library_slot = right_column.container(horizontal=True, horizontal_alignment="right")
+    tools_slot = right_column.container(
+        horizontal=True, horizontal_alignment="right", gap="small"
+    )
 
     mode_labels = {APP_MODE_NON_EXPERT: "Guided", APP_MODE_EXPERT: "Expert"}
     with toolbar:
@@ -317,11 +322,35 @@ def render_workspace_header(mode, location_context=None):
         st.rerun()
 
     def render_header_tools(key_prefix):
-        with library_slot:
+        with tools_slot:
             render_personal_library(key_prefix)
             if st.session_state.get(SESSION_KEY_LLM_TRACE):
                 if st.button("Activity", icon=":material/history:", key=f"{key_prefix}_activity"):
                     show_trace_dialog()
+            with st.popover("Downloads", icon=":material/download:", on_change="rerun"):
+                if key_prefix == "expert":
+                    last_run = st.session_state.get("expert_last_run")
+                    if last_run:
+                        export_messages = [
+                            {"role": MESSAGE_ROLE_ASSISTANT,
+                             "type": MESSAGE_TYPE_PVMAPS_RUN, "run_index": 0},
+                            {"role": MESSAGE_ROLE_ASSISTANT,
+                             "content": last_run["explanation"]},
+                            *st.session_state.get("expert_chat_messages", []),
+                        ]
+                        render_simulation_exports([last_run], "expert")
+                        render_conversation_export(export_messages, [last_run], "expert")
+                    else:
+                        st.caption("Run an estimate to export its results and conversation.")
+                else:
+                    runs = st.session_state.get(SESSION_KEY_PVMAPS_RUNS, [])
+                    messages = st.session_state.get(SESSION_KEY_CHAT_MESSAGES, [])
+                    if runs:
+                        render_simulation_exports(runs, "guided")
+                    if len(messages) > 1:
+                        render_conversation_export(messages, runs, "guided")
+                    if not runs and len(messages) <= 1:
+                        st.caption("Ask a question or run an estimate to create an export.")
 
     if mode == APP_MODE_EXPERT:
         render_header_tools("expert")
@@ -364,6 +393,12 @@ def render_workspace_header(mode, location_context=None):
                 }
                 st.session_state.pop(SESSION_KEY_QUESTIONNAIRE_STATE, None)
                 st.rerun()
+    guided_runs = st.session_state.get(SESSION_KEY_PVMAPS_RUNS, [])
+    if len(distinct_solar_runs(guided_runs)) >= 2 or len(crop_runs(guided_runs)) >= 2:
+        with toolbar:
+            if st.button("Compare estimates", icon=":material/compare_arrows:",
+                         key="guided_compare_estimates"):
+                show_comparison_dialog()
     render_header_tools("guided")
 
 
@@ -632,24 +667,6 @@ if st.session_state[SESSION_KEY_APP_MODE] == APP_MODE_EXPERT:
                 st.write(expert_chat_message["content"])
                 render_retrieved_sources(expert_chat_message.get("retrieved_sources"))
 
-        expert_export_messages = [
-            {
-                "role": MESSAGE_ROLE_ASSISTANT,
-                "type": MESSAGE_TYPE_PVMAPS_RUN,
-                "run_index": 0,
-            },
-            {
-                "role": MESSAGE_ROLE_ASSISTANT,
-                "content": expert_last_run["explanation"],
-            },
-            *st.session_state["expert_chat_messages"],
-        ]
-        with st.expander("Downloads", expanded=False):
-            render_simulation_exports([expert_last_run], "expert")
-            render_conversation_export(
-                expert_export_messages, [expert_last_run], "expert"
-            )
-
         expert_followup_question = st.chat_input(
             "Ask a question about this result", key="expert_chat_input"
         )
@@ -844,19 +861,6 @@ for message in st.session_state[SESSION_KEY_CHAT_MESSAGES]:
     with st.chat_message(message["role"]):
         st.write(message["content"])
         render_retrieved_sources(message.get("retrieved_sources"))
-
-render_simulation_comparison(distinct_solar_runs(
-    st.session_state.get(SESSION_KEY_PVMAPS_RUNS, [])
-))
-render_crop_comparison(st.session_state.get(SESSION_KEY_PVMAPS_RUNS, []), "guided")
-if len(st.session_state[SESSION_KEY_CHAT_MESSAGES]) > 1 or st.session_state.get(SESSION_KEY_PVMAPS_RUNS):
-    with st.expander("Downloads", expanded=False):
-        render_simulation_exports(st.session_state.get(SESSION_KEY_PVMAPS_RUNS, []), "guided")
-        render_conversation_export(
-            st.session_state[SESSION_KEY_CHAT_MESSAGES],
-            st.session_state.get(SESSION_KEY_PVMAPS_RUNS, []),
-            "guided",
-        )
 
 submitted_question = st.chat_input(CHAT_UI_TEXT["answer_label"], key="chat_input")
 if submitted_question:

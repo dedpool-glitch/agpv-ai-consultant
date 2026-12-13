@@ -1,14 +1,15 @@
 """Upload and manage the local searchable PDF library."""
 
 from services.personal_library import add_pdf, list_documents, remove_document
+from rag.source_titles import display_source_title
 
 
 def render_personal_library(key_prefix):
     import streamlit as st
 
-    added_name = st.session_state.pop(f"{key_prefix}_personal_added", None)
-    if added_name:
-        st.toast(f"Added {added_name} to My library.")
+    added_message = st.session_state.pop(f"{key_prefix}_personal_added", None)
+    if added_message:
+        st.toast(added_message)
     try:
         documents = list_documents()
         library_error = False
@@ -35,7 +36,10 @@ def render_personal_library(key_prefix):
                 if result["already_present"]:
                     st.info("This PDF is already in My library.")
                 else:
-                    st.session_state[f"{key_prefix}_personal_added"] = upload.name
+                    action = "Updated" if result.get("reindexed") else "Added"
+                    st.session_state[f"{key_prefix}_personal_added"] = (
+                        f"{action} {upload.name} in My library."
+                    )
                     st.rerun()
 
         if library_error:
@@ -74,7 +78,7 @@ def render_retrieved_sources(chunks):
         for chunk in chunks:
             metadata = chunk.get("metadata") or {}
             source = metadata.get("library") or "CEED library"
-            title = metadata.get("title") or "Unknown document"
+            title = display_source_title(metadata.get("title"))
             page = metadata.get("page")
             item = (source, title, page)
             if item in seen:

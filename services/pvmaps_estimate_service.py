@@ -14,6 +14,11 @@ from constants import (
 )
 from llm.candidate_config_validator import validate_candidate_config
 from llm.output_generator import explain_output
+from llm.recommendation_context import (
+    build_retrieval_queries,
+    build_run_context,
+    merge_retrieved_chunks,
+)
 from llm.recommended_pvmaps_config import generate_recommended_pvmaps_config
 from models.pvmaps.input_validator import validate_pvmaps_input
 from models.pvmaps.matlab_runner import run_pvmaps
@@ -29,25 +34,32 @@ from services.parameter_provenance import (
     describe_assumptions,
 )
 from services.run_context import compact_run
+from services.run_repeat_notice import find_identical_run, repeat_notice
 from services.simulation_log import log_simulation_run
 
 
-def retrieve_recommendation_context(session_state, latest_user_message):
+def retrieve_recommendation_context(session_state, latest_user_message, run_context=None):
     """
     Best-effort retrieval to ground the Recommender's parameter choices in
-    the actual research corpus. Any failure here just means the Recommender
-    falls back to its own general knowledge, same as before this existed.
+    the actual research corpus. Searches design topics (spacing and clearance,
+    array configuration, albedo) for the run's crop, plus the user's own
+    message, and merges the results. Any failure here just means the
+    Recommender falls back to its own general knowledge.
     """
-    query = latest_user_message
-    if not query:
-        user_profile = session_state.get(SESSION_KEY_USER_PROFILE) or {}
-        goal = user_profile.get("project_goal", "solar farm design")
-        query = f"PVMAPS solar farm design recommendations for {goal}"
+    if run_context is None:
+        run_context = build_run_context(
+            user_profile=session_state.get(SESSION_KEY_USER_PROFILE)
+        )
 
-    try:
-        return retrieve_for_source(RAG_SOURCE_BOTH, query, n_results=2)
-    except Exception:
-        return []
+    results_per_query = []
+    for query in build_retrieval_queries(run_context, latest_user_message):
+        try:
+            results_per_query.append(
+                retrieve_for_source(RAG_SOURCE_BOTH, query, n_results=2)
+            )
+        except Exception:
+            continue
+    return merge_retrieved_chunks(results_per_query)
 
 
 def run_recommended_pvmaps_estimate(
@@ -102,11 +114,20 @@ def run_recommended_pvmaps_estimate(
 
     if status_callback:
         status_callback(PROCESSING_STATUS_TEXT["retrieval"])
-    retrieved_context = retrieve_recommendation_context(session_state, latest_user_message)
+    run_context = build_run_context(
+        crop, sowing_date, session_state.get(SESSION_KEY_USER_PROFILE)
+    )
+    retrieved_context = retrieve_recommendation_context(
+        session_state, latest_user_message, run_context
+    )
     add_llm_trace(
         session_state,
         "recommendation_context_retrieval",
-        input_summary={"latest_user_message": latest_user_message},
+        input_summary={
+            "latest_user_message": latest_user_message,
+            "run_context": run_context,
+            "queries": build_retrieval_queries(run_context, latest_user_message),
+        },
         output={
             "retrieved_count": len(retrieved_context),
             "chunks": summarize_retrieved_chunks(retrieved_context),
@@ -124,6 +145,7 @@ def run_recommended_pvmaps_estimate(
         current_pvmaps_state=run_state,
         latest_user_message=latest_user_message,
         retrieved_context=retrieved_context,
+        run_context=run_context,
     )
     if status_callback:
         status_callback(PROCESSING_STATUS_TEXT["validation"])
@@ -137,6 +159,7 @@ def run_recommended_pvmaps_estimate(
             "conversation_history": conversation_history,
             "current_pvmaps_state": run_state,
             "latest_user_message": latest_user_message,
+            "run_context": run_context,
             "retrieved_context_count": len(retrieved_context),
         },
         output={
@@ -204,6 +227,9 @@ def run_recommended_pvmaps_estimate(
     session_state[SESSION_KEY_QUESTIONNAIRE_STATE] = baseline_state
     input_provenance = build_report_provenance(parameter_provenance, pvmaps_input)
     report_history = copy.deepcopy(session_state[SESSION_KEY_CHAT_MESSAGES])
+    duplicate_run = find_identical_run(
+        session_state[SESSION_KEY_PVMAPS_RUNS], pvmaps_input
+    )
 
     if status_callback:
         status_callback("Running PV-MAPS and SIMPLE..." if crop is not None
@@ -238,6 +264,12 @@ def run_recommended_pvmaps_estimate(
             conversation_history=report_history,
         )
 
+    if duplicate_run is not None:
+        explanation += repeat_notice(
+            session_state[SESSION_KEY_PVMAPS_RUNS][duplicate_run - 1],
+            duplicate_run, crop, sowing_date,
+        )
+
     run_record = {
         "analysis": "solar_and_crop" if crop_result is not None else "solar",
         "location_context": copy.deepcopy(location_context),
@@ -250,6 +282,7 @@ def run_recommended_pvmaps_estimate(
         "overrides": changed_fields,
         "input_provenance": copy.deepcopy(input_provenance),
         "assumptions": list(run_state["assumptions"]),
+        "duplicate_of_run": duplicate_run,
         "user_request": latest_user_message,
     }
     session_state[SESSION_KEY_PVMAPS_RUNS].append(run_record)

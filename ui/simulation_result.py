@@ -10,6 +10,7 @@ from ui.array_visualization import (
     configuration_caption,
     create_array_configuration_figure,
 )
+from ui.crop_inputs import render_crop_inputs
 from ui.crop_visualization import render_crop_with_pv
 
 
@@ -91,6 +92,28 @@ def run_location(run):
     return "Location not recorded"
 
 
+AZIMUTH_LABELS = {90: "east-west facing", 180: "north-south facing"}
+
+
+def setup_summary(run):
+    """One line naming exactly which setup produced this result."""
+    if run.get("analysis") == "crop_open_sky":
+        return ("Crop-only run: no PV panels are modeled, so panel settings such "
+                "as azimuth and tilt do not apply.")
+    array = (run.get("input") or {}).get("array") or {}
+    parts = ["PV + crop" if run.get("crop_result") else "PV only"]
+    config = array.get("config")
+    if config:
+        parts.append(f"array: {config}")
+    azimuth = array.get("azimuth")
+    if azimuth is not None:
+        label = AZIMUTH_LABELS.get(azimuth)
+        parts.append(f"azimuth {format_value(azimuth)}°" + (f" ({label})" if label else ""))
+    if array.get("tilt") is not None and config not in ("tracking", "GSVBF"):
+        parts.append(f"tilt {format_value(array['tilt'])}°")
+    return "Setup: " + " · ".join(parts)
+
+
 def render_simulation_result(run, show_crop=False):
     import matplotlib.pyplot as plt
     import streamlit as st
@@ -99,6 +122,7 @@ def render_simulation_result(run, show_crop=False):
         crop = run["crop_result"]
         st.markdown("### Crop yield without PV")
         st.write(run_location(run))
+        st.caption(setup_summary(run))
         st.metric("Mean grain yield", f"{crop['mean_grain_yield_t_ha']:.2f} t/ha")
         sowing = date.fromisoformat(crop["sowing_date"])
         maturity = date.fromisoformat(crop["maturity_date"])
@@ -108,6 +132,7 @@ def render_simulation_result(run, show_crop=False):
             f"({(maturity - sowing).days} days after sowing)."
         )
         st.caption("SIMPLE estimates final grain yield using site weather and sunlight without PV shade. This is a model estimate, not a measured harvest.")
+        render_crop_inputs(run)
         with st.expander("Crop assumptions"):
             st.write("; ".join(crop.get("assumptions") or []))
         return
@@ -118,6 +143,7 @@ def render_simulation_result(run, show_crop=False):
         unit = "kWh/m"
     st.markdown(f"### {run.get('label') or 'Solar-yield estimate'}")
     st.write(run_location(run))
+    st.caption(setup_summary(run))
     st.metric("Annual solar yield", f"{format_value(output.get('yearly_yield'))} {unit}")
     if unit == "kWh/m":
         st.caption("Annual electricity generated per meter of solar-panel row, not per square meter or for the whole farm.")

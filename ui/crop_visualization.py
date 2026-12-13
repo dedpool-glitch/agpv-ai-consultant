@@ -1,6 +1,7 @@
 """Shared PV + SIMPLE visuals for Guided and Expert result cards."""
 
 from ui.array_visualization import create_array_configuration_figure
+from ui.crop_inputs import render_crop_inputs
 
 
 def crop_visualization_data(run):
@@ -32,6 +33,7 @@ def render_crop_with_pv(run):
     st.subheader("Crop yield with PV")
     st.metric("Mean grain yield", f"{crop['mean_grain_yield_t_ha']:.2f} t/ha")
     st.write(f"{crop['crop'].title()} sown {crop['sowing_date']}; estimated maturity {crop['maturity_date']}.")
+    render_crop_inputs(run)
 
     if crop.get("open_sky_grain_yield_t_ha") is not None:
         with st.expander("Optional: compare with modeled open sky"):

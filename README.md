@@ -3,57 +3,68 @@
 AI-assisted agrivoltaic planning prototype for the CEED group at Purdue.
 
 This repository contains a Streamlit application that combines conversational
-intake, validated PVMAPS inputs, MATLAB/PVMAPS simulation, and LLM-generated
-plain-language explanations.
+intake, validated PVMAPS inputs, MATLAB/PVMAPS simulation, the SIMPLE crop model,
+research retrieval, and LLM-generated plain-language explanations.
+
+**New to the codebase? Start with [`docs/KT_Guide.md`](docs/KT_Guide.md)**, the
+knowledge-transfer guide covering architecture, setup, data flow, testing,
+deployment, known issues, and how to extend the project.
 
 ## Repository Contents
 
 The current prototype supports:
 
-- A user-facing AgPV consultation flow.
-- Location-aware solar-yield estimation.
+- Two modes: **Guided** (conversational) and **Expert** (direct input form).
+- Location-aware solar-yield estimation with PV-MAPS.
+- Crop-yield estimation with the SIMPLE model, either under a PV layout
+  (PV + crop) or without panels (crop only), using NASA POWER weather.
 - LLM-assisted discussion of AgPV planning tradeoffs.
-- RAG pipeline for CEED paper retrieval and paper-grounded answers.
-- Background PVMAPS simulation when a solar-yield estimate is useful.
+- Research retrieval over CEED papers and two textbooks, plus a personal PDF
+  library, with sources shown.
 - Deterministic validation before MATLAB/PVMAPS is called.
-- Simple result visualization and explanation.
+- Result cards that show the inputs used, saved-run comparison, and
+  Excel/CSV/transcript exports.
+- Optional access passcode and per-user API keys for shared demo links.
 
-The prototype currently combines solar-yield estimation with an early CEED
-paper RAG pipeline. Crop-yield modeling, economic analysis, multi-run
-simulation comparison, and multi-model decision support are planned extensions.
+Economic analysis and multi-model decision support are planned extensions.
 
 ## Current Application Flow
 
 ```text
 user profile and optional site location
--> conversational AgPV intake
--> LLM decides whether a PVMAPS estimate is useful
--> LLM proposes a candidate PVMAPS configuration
--> Python validation checks the candidate inputs
--> MATLAB/PVMAPS runs in the background
--> monthly/yearly solar yield is shown
--> conversation continues with the result available as context
+-> every chat message is classified (general question, intake, or run request)
+-> general questions: research retrieval + grounded answer
+-> run requests: the LLM reports what was asked for (solar, crop, panels)
+   and a fixed rule picks PV only, PV + crop, or crop only
+-> LLM proposes a PVMAPS configuration (PV runs)
+-> Python validation checks the inputs
+-> MATLAB runs PV-MAPS and/or SIMPLE
+-> results, assumptions, and inputs are shown; the conversation continues
+   with the result available as context
 ```
 
 ## Technology Stack
 
 - Python
 - Streamlit
-- Purdue GenAI Studio API
+- Purdue GenAI Studio API (default model `llama4:latest`)
 - MATLAB Engine for Python
-- PVMAPS
-- pandas
-- SciPy
+- PV-MAPS and the SIMPLE crop model (MATLAB)
+- NASA POWER daily weather API
+- ChromaDB, Docling, and sentence-transformer embeddings (retrieval)
+- pandas, openpyxl, matplotlib
 - geopy
 - pytest
 
 ## Personal research library
 
 In Guided or Expert mode, open **My library** to add searchable PDFs. The app
-extracts text, indexes short passages in a separate local Chroma collection,
+uses Docling to read PDF text and tables, indexes passages in a separate local Chroma collection,
 and searches those passages alongside the shared CEED library when answering
 general questions or Expert follow-ups. Answers list the retrieved sources.
-Scanned PDFs need OCR before upload; a PDF may be at most 20 MB and 100 pages.
+Docling can also attempt OCR on scanned PDFs; results depend on scan quality. A PDF
+may be at most 20 MB and 100 pages. Parsing a long PDF can take a few minutes.
+To refresh a PDF indexed by an older version, add the same file again.
 
 On Windows, the original PDFs and personal vector index live in
 `%LOCALAPPDATA%\AgPV-Assistant\personal_library`, outside this repository.
@@ -71,15 +82,23 @@ before different visitors could have private libraries on one server.
 ## Project Structure
 
 ```text
-app.py          Streamlit application entry point
-models/pvmaps/  PVMAPS input builders, validators, runner, and bundled runtime
-questionnaire/  questionnaire state, parsing, and PVMAPS conversion helpers
-llm/            LLM client, prompts, extraction, questions, and candidate config
-services/       geocoding, panel specs, NASA lookup, reporting, and app services
-demos/          isolated command-line demo pipelines
+app.py          Streamlit application entry point (Guided and Expert modes)
+constants.py    labels, defaults, validation limits, field schema, session keys
+llm/            LLM client, all prompts, turn router, PV config recommender,
+                answerers, retrieval routing, explanation generator
+services/       run orchestration, provenance, geocoding, logging, exports,
+                personal library, and other app services
+models/pvmaps/  PVMAPS input descriptor, validators, runner, bundled runtime
+models/simple/  SIMPLE crop model runner, weather, light conversion, crop specs
+questionnaire/  PV input state, parsing, and PVMAPS conversion helpers
+rag/            PDF parsing, chunking, equation handling, Chroma retrieval
+ui/             result cards, plots, comparison views, export controls
+data/           panel_specs.json and the shared Chroma index (data/chroma_db)
+papers/, books/ source PDFs for the two research collections
+demos/          evaluation and demo scripts
 tests/          unit and integration tests
-docs/           design notes, progress notes, and project documentation
-rag/            document loading, chunking, Chroma retrieval, and RAG answering
+packaging/      separate Windows packaging (see packaging/README.md)
+docs/           KT guide, design notes, evaluation notes, and demo guide
 ```
 
 ## Prerequisites
@@ -95,9 +114,9 @@ a working MATLAB Engine for Python install, the app will fail on startup.
   release (each `matlabengine` version supports exactly one MATLAB release --
   see the pin note in `requirements.txt`, and check the "Required MathWorks
   Products" on each release's PyPI page if your MATLAB version differs).
-- A Purdue GenAI Studio API key (see `docs/AgPV_Student_How_To_Guide.docx` for
-  how to get one) -- this can be entered directly in the app on first launch,
-  no `.env` file required.
+- A Purdue GenAI Studio API key (see `docs/AgPV_Demo_guide.md` for how to get
+  one) -- this can be entered directly in the app on first launch, no `.env`
+  file required.
 
 ## Setup
 
@@ -122,7 +141,14 @@ PURDUE_GENAI_KEY=your_api_key_here
 ```
 
 The `.env` file should not be committed. If you skip this, the app will ask
-for your API key in the browser on first launch instead.
+for your API key in the browser on first launch instead. Do not keep a real key
+in `.env` on a machine that serves other users: it replaces the per-user key
+prompt for everyone.
+
+Other optional environment variables: `AGPV_ACCESS_PASSCODE` (adds a passcode
+screen for shared links), `AGPV_CONTEXTUAL_RAG` (set to `0` to turn off
+contextual query rewriting), and `AGPV_PERSONAL_LIBRARY_ROOT` (personal library
+folder). See `docs/KT_Guide.md`, section 3.
 
 ## Running the App
 

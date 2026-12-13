@@ -1,159 +1,75 @@
-# Codebase Walkthrough: One Full User Journey
+# Codebase Walkthrough: Three Journeys Through the Live Code
 
-This traces a single concrete scenario end to end through the actual live code path in
-`app.py` — not every branch, just the spine everything else hangs off. The scenario:
-a farmer fills out the profile form, gives a location, and asks for a quick solar-yield
-estimate.
+This traces three concrete scenarios through the code that actually runs today. For the
+architecture and reference material, read `docs/KT_Guide.md` first. This file is the
+"follow one request all the way down" companion.
 
-Read this top to bottom once, then try covering the "what it does" column and recalling
-it yourself. Wherever you blank, that's your real reading list — not the whole repo.
+Read it once, then cover the right-hand column and try to recall each step by function
+name. Wherever you blank is your real reading list, not the whole repo.
 
-## 0. Before any of this: what's live vs. legacy
+The old version of this file described an earlier design (a field-by-field questionnaire
+loop, an unwired RAG pipeline, no crop model). Those pieces are gone or have been
+replaced; do not look for `plan_next_consultation_step` or `start_consultation`.
 
-`app.py` only imports from `llm/`: `consultation_planner`, `general_agpv_answerer`, and
-(indirectly, via `services/pvmaps_estimate_service.py`) `candidate_config_validator`,
-`output_generator`, `recommended_pvmaps_config`.
+## Journey A: "Estimate the maize and solar yield for my farm, sown May 15, 2024"
 
-`llm/candidate_config_generator.py`, `llm/intent_classifier.py`,
-`llm/parameter_extractor.py`, and `llm/question_generator.py` are **not imported by
-app.py at all**. They're an earlier field-by-field questionnaire design (ask one
-field, classify the answer, extract a value, ask the next field) that got superseded
-by the current two-stage design: `consultation_planner` decides *when* enough is known,
-`recommended_pvmaps_config` fills in *everything at once* from context. Those four
-files are only exercised by the standalone scripts in `demos/` now. Don't spend time
-feeling like you need to understand them as part of the live app — they're historical,
-not dead weight to delete without checking, but not part of this walkthrough either.
+The user is in Guided mode, has filled the profile form, and has a confirmed site.
 
-## 1. Profile form — `app.py`
+| Step | Where | What happens |
+|---|---|---|
+| 1 | `app.py` chat input | The message is appended to `chat_messages` and saved as `pending_chat_question`, then the page reruns. |
+| 2 | `llm/consultation_planner.py` `route_conversation_turn` | One LLM call returns `turn_type=run_pvmaps`, `wants_solar_yield=true`, `wants_crop_yield=true`, `panels=with`, `crop=maize`, `sowing_date=2024-05-15`. |
+| 3 | `services/guided_crop_request.py` `derive_analysis` | The fixed rule turns that into `solar_and_crop` (PV + crop). No keyword matching is involved. |
+| 4 | `app.py` crop branch | `resolve_crop_inputs` confirms crop and date. It checks that a location exists and that the sowing year is a completed year. If something is missing it asks one question and stores `pending_crop_request`. |
+| 5 | `services/pvmaps_estimate_service.py` `run_recommended_pvmaps_estimate` | Orchestrates the rest (steps 6 to 12). |
+| 6 | `retrieve_recommendation_context` | Retrieves 2 excerpts per research collection to ground the recommender. Failure is non-fatal. |
+| 7 | `llm/recommended_pvmaps_config.py` | One LLM call proposes eight PV parameters, justifications, and where each value came from. |
+| 8 | `llm/candidate_config_validator.py` | Required fields and coercion through `questionnaire/parser.py`. A failure ends the turn with a message. |
+| 9 | `questionnaire/to_pvmaps.py`, `models/pvmaps/input_validator.py` | Build the nested PV-MAPS input (panel specs from `data/panel_specs.json`) and apply the physical safety gate. |
+| 10 | `services/run_repeat_notice.py` | Checks whether this PV input is identical to an earlier run so the user is told if nothing changed. |
+| 11 | `services/combined_estimate_service.py` `run_combined_estimate` | Fetches NASA POWER weather, then `run_pvmaps(include_ground_light=True)` runs `models/simple/pv_batch.py` in a separate `matlab -batch` process, `models/simple/light.py` expands monthly light to daily rows, and `models/simple/matlab_runner.py` `run_simple` runs SIMPLE twice (PV light and open-sky baseline). |
+| 12 | Same service | The run record (`analysis`, `input`, `output`, `crop_result`, provenance, assumptions) is appended to `pvmaps_runs`, a result-card marker is added to the chat, and `services/simulation_log.py` writes a log row. The summary sentence is templated. |
+| 13 | `ui/simulation_result.py`, `ui/crop_visualization.py`, `ui/crop_inputs.py` | Render the card from the saved run data: setup line, solar yield, monthly chart, configuration table, crop inputs, crop yield versus ground light. |
 
-The very first block in `app.py` (`if "user_profile" not in st.session_state`) renders
-a Streamlit form: user type, role details, solar experience, project goal, goal
-details, site location text box, optional datasheet upload.
+Two safety properties to notice: the LLM never touches the simulator input directly (steps
+8 and 9 sit between), and the displayed facts come from the saved run, not from LLM text.
 
-On submit, if a location was typed, it calls:
+## Journey B: "Why did you use that pitch?" after a run exists
 
-```
-services/location_geocoder.py -> geocode_location(site_location)
-```
+| Step | Where | What happens |
+|---|---|---|
+| 1 | `route_conversation_turn` | Classified `general_chat`, with both `wants_*` fields false. |
+| 2 | `app.py` final branch | `decide_rag_source` (`llm/rag_source_router.py`) decides whether retrieval is needed. A question fully answered by the recorded run needs none. |
+| 3 | `rag/pipeline.py` `retrieve_for_source` | If research is needed, searches both collections independently and, for math-like questions, reranks with an equation bonus and attaches parent text (`rag/vector_db.py`). `retrieve_personal_context` adds personal-library excerpts. |
+| 4 | `llm/general_agpv_answerer.py` | Answers with the profile, location, latest run (compacted by `services/run_context.py`), conversation, and retrieved excerpts. |
+| 5 | `ui/personal_library.py` `render_retrieved_sources` | Shows which sources were used. |
 
-which turns free text like "Lafayette, Indiana" into a confirmed address + lat/lon.
-That result becomes `st.session_state["location_context"]`. The form's other answers
-become `st.session_state["user_profile"]` — a plain dict, not validated against any
-schema at this point (validation happens later, downstream, against the PVMAPS input,
-not against what the user typed here).
+A general question that arrives while a crop request is pending is answered normally. The
+pending request is kept, so the user can still supply the missing detail afterward.
 
-Then it calls `start_consultation(location_context)` and reruns the page.
+## Journey C: Expert mode, "Solar + crop yield"
 
-## 2. The consultation loop — `start_consultation` in `app.py` + `llm/consultation_planner.py`
+| Step | Where | What happens |
+|---|---|---|
+| 1 | `app.py` Expert section | The user confirms a site (`geocode_location`), picks a crop and sowing date, and edits PV inputs. Fields are generated from `models/pvmaps/pvmaps.json` via `models/pvmaps/descriptor.py`. |
+| 2 | `models/pvmaps/input_validator.py` and the descriptor constraints | Validate before anything runs. |
+| 3 | `services/combined_estimate_service.py` `run_combined_estimate` | Same PV + crop pipeline as Journey A, step 11. There is no recommender and no turn router in this mode. |
+| 4 | `app.py`, `ui/simulation_result.py`, `ui/crop_visualization.py` | Result card, comparison with earlier runs (`ui/crop_comparison.py`, `ui/simulation_comparison.py`), and exports. |
+| 5 | `llm/expert_followup_answerer.py`, `plan_expert_retrieval` | The "Ask about this result" chat answers follow-ups using the run and research excerpts. |
 
-`start_consultation` calls:
+## Where each decision is made
 
-```
-llm/consultation_planner.py -> plan_next_consultation_step(
-    api_key, user_profile, location_context, consultation_history
-)
-```
-
-This sends one LLM call asking, in effect: "given what we know so far, do we have
-enough to attempt a PVMAPS estimate, or should we ask one more question?" The response
-is parsed into `{"question", "known_facts", "reason", "ready_for_pvmaps"}`.
-
-- If `ready_for_pvmaps` is `False`: the planner's `question` gets shown in a
-  chat-style loop (`goal_follow_up_messages`). Each time the user answers, their answer
-  is appended to **both** `goal_follow_up_messages` (what's displayed) and
-  `consultation_messages` (the structured history sent back into the planner next
-  time). The planner runs again with the growing history until it says
-  `ready_for_pvmaps = True`.
-- If `ready_for_pvmaps` is `True` (sometimes immediately, if the user's first message
-  already gave enough): it sets `post_consultation_route = "general_chat"` and calls
-  `run_recommended_pvmaps_estimate` right away.
-
-**Why this exists as a separate step from general chat:** it's the only place that
-builds a real `consultation_messages` history before ever asking for a PVMAPS
-recommendation. (This is also the exact mechanism that broke when RAG routing was
-added directly into `general_chat` and this loop got deleted — see the debugging
-session from earlier for the full story. It's back now, intact.)
-
-## 3. Generating the recommendation — `services/pvmaps_estimate_service.py`
-
-`run_recommended_pvmaps_estimate(session_state, api_key, location_context)` is the
-orchestrator for everything from "we have enough context" to "here's a finished
-estimate or a clear failure." In order:
-
-1. Bails out early with a chat message if `lat`/`lon` are missing — no point calling
-   an LLM for a config with no coordinates.
-2. Builds `consultation_history` from three lists: `consultation_messages`,
-   `general_chat_messages`, `post_result_messages`.
-3. Calls `llm/recommended_pvmaps_config.py -> generate_recommended_pvmaps_config(...)`,
-   which sends **one big LLM call** with the user profile, location, full
-   consultation history, current (mostly-null) PVMAPS state, and the allowed field
-   schema, asking the model to propose values for every missing field plus a short
-   justification for each. The response is expected to be raw JSON shaped like
-   `{"pvmaps_inputs": {...8 fields...}, "justifications": {...}}`.
-4. Passes that straight into `llm/candidate_config_validator.py ->
-   validate_candidate_config(candidate)`, which checks `pvmaps_inputs` exists, then
-   runs each of the 8 required fields through
-   `questionnaire/parser.py -> parse_questionnaire_answer` (type/range coercion per
-   field). Any missing field or parse error becomes a validation error string.
-5. Logs all of this via `services/llm_trace.py -> add_llm_trace(...)` — this is the
-   sidebar trace panel you've been reading during debugging. Every major decision
-   point in the app logs through this one function; it's worth knowing it exists
-   everywhere, not just here.
-6. **If validation failed:** appends the "did not pass validation yet" chat message
-   and stops. (This is the exact failure mode from the debugging session — a
-   `recommendation_failed` decision here, either from thin context or, as it turned
-   out, the model returning a tool call instead of the requested JSON.)
-7. **If validation passed:** merges the recommended values into
-   `questionnaire/state.py`'s state dict (only overwriting fields that were still
-   `None`, via `update_questionnaire_state(..., assumed=True)`), then:
-   - `questionnaire/to_pvmaps.py -> build_pvmaps_input_from_questionnaire(state, lat, lon)`
-     resolves panel specs (via `services/panel_specs.py`, or hardcoded defaults if
-     `panel_model == "default values"`) and shapes everything into the nested dict
-     PVMAPS itself expects (`module.*`, `array.*`, `lat`, `lon`).
-   - `models/pvmaps/input_validator.py -> validate_pvmaps_input(pvmaps_input)` runs a second,
-     independent set of checks — physical/numeric bounds this time (efficiency
-     ranges, tilt range, albedo range, the `elevation > module height / 2` clearance
-     rule), not the LLM-facing field checks from step 4. **This is the deliberate
-     "don't trust the LLM, verify the physics" gate** — the whole reason a
-     conversational LLM is allowed anywhere near a MATLAB simulator at all.
-   - If that passes: `models/pvmaps/matlab_runner.py -> run_pvmaps(pvmaps_input, script_path)`
-     starts a MATLAB engine, pushes every field into a MATLAB `input` struct via
-     `eng.eval(...)`, and calls the actual `simulate()` function from the PVMAPS
-     MATLAB codebase, returning yearly/monthly/daily yield.
-   - `llm/output_generator.py -> explain_output(output, api_key, user_profile)` sends
-     one more LLM call to turn the raw numeric output into a plain-language
-     explanation for a non-expert.
-   - The explanation and a `"type": "latest_estimate"` marker get appended to
-     `general_chat_messages`, which is what triggers the chart-rendering block back
-     in `app.py`'s render loop.
-
-## 4. General chat, after the estimate — back in `app.py`
-
-Once `post_consultation_route == "general_chat"`, every subsequent user message goes
-through `llm/general_agpv_answerer.py -> answer_general_agpv_question(...)`, which
-gets the question, profile, location, current questionnaire state, the latest PVMAPS
-output (if any), and the full conversation history, and returns a plain-language
-answer. Each turn also re-checks `plan_next_consultation_step` — the same planner
-from step 2 — in case a **later** message reveals enough new information to attempt
-PVMAPS again (relevant if the first pass never reached `ready_for_pvmaps`, or if you're
-using this loop as the entry point when RAG routing exists — see below).
-
-## 5. Where RAG fits in (currently unwired)
-
-`rag/` is a complete, separately-working pipeline — `document_loader.py` (Docling PDF
-parsing), `chunker.py` (HybridChunker, tokenizer-aware, structure-aware chunking),
-`vector_db.py` (Chroma collection helpers), `rag_answerer.py` (formats retrieved
-chunks into a prompt and answers from them only). The `ceed_group_papers` Chroma
-collection already exists and is populated (804 chunks). None of this is currently
-called from `app.py` — the previous attempt to wire it in via a `message_router`
-accidentally deleted the step-2 consultation loop in the process, and separately hit a
-model-side tool-calling issue unrelated to the wiring itself. Both are understood now;
-re-wiring it properly (without touching step 2, and with a guard against tool-call-
-shaped LLM responses) is a discrete next task, not something this walkthrough covers.
+| Decision | Made by |
+|---|---|
+| Question, intake, or run request? | The turn router (LLM) |
+| PV only, PV + crop, or crop only? | `derive_analysis` (Python rule) from the router's fields |
+| Are these PV parameters acceptable? | `candidate_config_validator` and `input_validator` (Python) |
+| What are the yields? | MATLAB (PV-MAPS and SIMPLE) |
+| Should research be retrieved? | The RAG source router (LLM), with a retrieval fallback |
+| What does the result card say? | Saved run data (Python), not the LLM |
 
 ## Self-check
 
-Before moving to any other file in the repo, try narrating steps 1 through 4 above out
-loud, from memory, using only function names (not this document). Then pick one thing
-you got fuzzy on and go reread *only* that file. That's a better use of an hour than
-reading every file in `services/` and `models/pvmaps/` in alphabetical order.
+Narrate Journey A out loud from memory using only function names. Then pick the step you
+got fuzzy on and reread only that file. That is a better use of an hour than reading every
+file in `services/` alphabetically.
