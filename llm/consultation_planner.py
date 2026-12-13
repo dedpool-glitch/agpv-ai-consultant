@@ -4,6 +4,7 @@ from constants import TURN_TYPE_GENERAL_CHAT, TURN_TYPES
 from llm.prompts import LLM_SYSTEM_TURN_ROUTER_PROMPT
 from llm.client import call_llm
 from llm.json_utils import parse_json_response
+from services.guided_crop_request import derive_analysis, planner_flag, planner_panels
 from services.run_context import compact_run
 
 
@@ -75,6 +76,9 @@ def route_conversation_turn(
             "known_facts": [],
             "reason": "Fallback to general chat because the router returned invalid JSON.",
             "mentioned_location": None,
+            "wants_solar_yield": False,
+            "wants_crop_yield": False,
+            "panels": "unspecified",
             "analysis": "solar",
             "crop": None,
             "sowing_date": None,
@@ -90,13 +94,22 @@ def route_conversation_turn(
             "Direct user question must be answered before optional project discovery."
         )
 
+    wants_solar = planner_flag(plan.get("wants_solar_yield"))
+    wants_crop = planner_flag(plan.get("wants_crop_yield"))
+    panels = planner_panels(plan.get("panels"))
     return {
         "turn_type": turn_type,
         "question": plan.get("question"),
         "known_facts": plan.get("known_facts", []),
         "reason": plan.get("reason"),
         "mentioned_location": plan.get("mentioned_location") or None,
-        "analysis": plan.get("analysis") if plan.get("analysis") in ("solar", "solar_and_crop", "crop_open_sky", "crop_unspecified") else "solar",
+        "wants_solar_yield": wants_solar,
+        "wants_crop_yield": wants_crop,
+        "panels": panels,
+        "analysis": derive_analysis(
+            wants_solar, wants_crop, panels,
+            (pending_crop_request or {}).get("analysis"),
+        ),
         "crop": plan.get("crop"),
         "sowing_date": plan.get("sowing_date"),
     }

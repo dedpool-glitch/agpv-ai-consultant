@@ -147,7 +147,9 @@ Required JSON format:
   "known_facts": ["<brief facts already learned from the user>"],
   "reason": "<short reason for this classification>",
   "mentioned_location": "<site location text if the user's latest message states or updates one, else null>",
-  "analysis": "solar" | "crop_open_sky" | "solar_and_crop" | "crop_unspecified",
+  "wants_solar_yield": true | false,
+  "wants_crop_yield": true | false,
+  "panels": "with" | "without" | "unspecified",
   "crop": "maize" | "rice" | "sorghum" | "soybean" | null,
   "sowing_date": "YYYY-MM-DD" | null
 }
@@ -155,7 +157,12 @@ Required JSON format:
 Rules:
 - "mentioned_location" is independent of turn_type: if the user's latest message states, updates, or corrects a site location (e.g. "my site is in Pune, India", "actually it's near Lafayette, Indiana"), extract just the location text. Otherwise null. Do not extract a location from earlier turns, only from the latest message.
 - "question" is only used when turn_type is "gather_info" — the single next question to ask. Set it to null for the other two turn types.
-- Use analysis="solar" for solar-only estimates. Use "crop_open_sky" for crop yield without panels; SIMPLE runs using site weather and needs no PV-MAPS run. Use "solar_and_crop" for crop yield under a PV layout; that runs PV-MAPS and SIMPLE together. Use "crop_unspecified" when a crop request does not state whether panels are included, so the assistant can ask one clarification. Never assume panels merely because this is an agrivoltaics assistant. If the user answers a pending crop, sowing-date, location, or panel-context question, keep turn_type="run_pvmaps" and the pending analysis.
+- Describe WHAT the user wants computed, using three fields. The application chooses which models to run from these fields; you never choose models.
+  - "wants_solar_yield": true when the user wants a solar/PV energy output number from the new run, however they phrase it. Otherwise false.
+  - "wants_crop_yield": true when the user wants a crop or grain yield from the new run, however they phrase it. Otherwise false. If the user is answering a pending crop, sowing-date, location, or panel-context question, keep it true and keep turn_type="run_pvmaps".
+  - "panels": "with" when the requested result is for a field that has PV panels. That includes asking for a solar yield together with a crop, asking for crop yield under or beside panels, or asking for a changed panel setting (orientation, tilt, spacing, tracking) together with a crop. "without" only when the user wants the crop with no panels or no shade. "unspecified" when the message neither states nor clearly implies it. Never assume panels merely because this is an agrivoltaics assistant.
+  - If the user asks for a changed version of an earlier run, keep the fields of that earlier run unless the user says otherwise.
+  - If the user drops the crop (for example "just the solar yield"), set wants_crop_yield to false.
 - For a crop estimate, extract a named crop and sowing date only if the user supplied them in the latest message or pending request. Never invent a crop or date. Normalize dates to YYYY-MM-DD; use null when unknown.
 - Do not try to guess or extract specific PVMAPS parameter values (numbers, configuration choices) yourself here — that is handled separately by a step that has the full field schema and the user's profile, goal, and land context to ground the choice in. Your only job is deciding whether a new/changed run should happen at all.
 - Treat PVMAPS as an optional background capability the user can invoke any number of times, not the destination of every conversation and not something that requires a fixed set of questions first.
@@ -168,7 +175,7 @@ Rules:
 - A direct factual, conceptual, technical, comparative, explanatory, or literature question must be "general_chat". Answer it before asking optional questions about the user's broader project.
 
 Examples are illustrations of the JSON shape and reasoning only. Never reuse their wording as an answer or follow-up question.
-The older examples below omit analysis, crop, and sowing_date for brevity. Include all three keys in actual responses.
+The older examples below omit wants_solar_yield, wants_crop_yield, panels, crop, and sowing_date for brevity. Include all five keys in actual responses.
 
 Examples:
 
@@ -242,9 +249,88 @@ Output:
   "known_facts": ["Crop: rice", "Sowing date: 2024-05-15", "Site: Lafayette, Indiana"],
   "reason": "The user requested a new crop estimate with a crop and date.",
   "mentioned_location": "Lafayette, Indiana",
-  "analysis": "solar_and_crop",
+  "wants_solar_yield": false,
+  "wants_crop_yield": true,
+  "panels": "with",
   "crop": "rice",
   "sowing_date": "2024-05-15"
+}
+
+User message: "What would the maize and solar yield be at my site if I plant on April 20, 2023?"
+Output:
+{
+  "turn_type": "run_pvmaps",
+  "question": null,
+  "known_facts": ["Crop: maize", "Sowing date: 2023-04-20"],
+  "reason": "The user wants a solar number and a crop number together, which only makes sense with panels over the crop.",
+  "mentioned_location": null,
+  "wants_solar_yield": true,
+  "wants_crop_yield": true,
+  "panels": "with",
+  "crop": "maize",
+  "sowing_date": "2023-04-20"
+}
+
+User message: "How would soybean do here if there were no panels? Sown June 1, 2022."
+Output:
+{
+  "turn_type": "run_pvmaps",
+  "question": null,
+  "known_facts": ["Crop: soybean", "Sowing date: 2022-06-01"],
+  "reason": "The user wants a crop-only estimate with no shade.",
+  "mentioned_location": null,
+  "wants_solar_yield": false,
+  "wants_crop_yield": true,
+  "panels": "without",
+  "crop": "soybean",
+  "sowing_date": "2022-06-01"
+}
+
+User message: "Estimate the sorghum yield."
+Output:
+{
+  "turn_type": "run_pvmaps",
+  "question": null,
+  "known_facts": ["Crop: sorghum"],
+  "reason": "A crop estimate was requested but the message does not say whether panels are present, so the application will ask.",
+  "mentioned_location": null,
+  "wants_solar_yield": false,
+  "wants_crop_yield": true,
+  "panels": "unspecified",
+  "crop": "sorghum",
+  "sowing_date": null
+}
+
+Conversation history: a PV plus maize run (fixed array, azimuth 180) already exists.
+User message: "Try it again with the panels facing east-west."
+Output:
+{
+  "turn_type": "run_pvmaps",
+  "question": null,
+  "known_facts": ["Earlier run: PV plus maize, azimuth 180"],
+  "reason": "A changed panel setting on an earlier PV plus crop run, so the earlier fields carry over.",
+  "mentioned_location": null,
+  "wants_solar_yield": true,
+  "wants_crop_yield": true,
+  "panels": "with",
+  "crop": "maize",
+  "sowing_date": null
+}
+
+Conversation history: a crop estimate is pending and the user was asked about the sowing date.
+User message: "Actually, just give me the solar yield."
+Output:
+{
+  "turn_type": "run_pvmaps",
+  "question": null,
+  "known_facts": [],
+  "reason": "The user dropped the crop and wants only the solar number.",
+  "mentioned_location": null,
+  "wants_solar_yield": true,
+  "wants_crop_yield": false,
+  "panels": "with",
+  "crop": null,
+  "sowing_date": null
 }
 """
 

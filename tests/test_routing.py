@@ -68,21 +68,65 @@ def test_simulation_request_is_not_downgraded(monkeypatch):
     assert plan["turn_type"] == TURN_TYPE_RUN_PVMAPS
 
 
-def test_router_preserves_combined_analysis_fields(monkeypatch):
+def _plan_for(monkeypatch, fields, pending=None):
     monkeypatch.setattr(
         "llm.consultation_planner.call_llm",
-        lambda *_args, **_kwargs: json.dumps({
-            "turn_type": "run_pvmaps", "analysis": "solar_and_crop",
-            "crop": "maize", "sowing_date": "2024-05-15",
-        }),
+        lambda *_args, **_kwargs: json.dumps({"turn_type": "run_pvmaps", **fields}),
     )
-    plan = route_conversation_turn(
-        "key", latest_user_message="Estimate maize yield, sown May 15, 2024"
+    return route_conversation_turn(
+        "key", latest_user_message="anything", pending_crop_request=pending
     )
+
+
+def test_router_preserves_combined_analysis_fields(monkeypatch):
+    plan = _plan_for(monkeypatch, {
+        "wants_solar_yield": False, "wants_crop_yield": True, "panels": "with",
+        "crop": "maize", "sowing_date": "2024-05-15",
+    })
     assert plan["turn_type"] == TURN_TYPE_RUN_PVMAPS
     assert (plan["analysis"], plan["crop"], plan["sowing_date"]) == (
         "solar_and_crop", "maize", "2024-05-15",
     )
+
+
+def test_solar_plus_crop_request_runs_both_models_whatever_the_wording(monkeypatch):
+    plan = _plan_for(monkeypatch, {
+        "wants_solar_yield": True, "wants_crop_yield": True, "panels": "unspecified",
+    })
+    assert plan["analysis"] == "solar_and_crop"
+
+
+def test_crop_request_without_panel_context_is_left_to_ask(monkeypatch):
+    plan = _plan_for(monkeypatch, {
+        "wants_solar_yield": False, "wants_crop_yield": True, "panels": "unspecified",
+    })
+    assert plan["analysis"] == "crop_unspecified"
+
+
+def test_pending_panel_context_is_inherited_not_asked_again(monkeypatch):
+    plan = _plan_for(
+        monkeypatch,
+        {"wants_solar_yield": False, "wants_crop_yield": True, "panels": "unspecified"},
+        pending={"analysis": "crop_open_sky"},
+    )
+    assert plan["analysis"] == "crop_open_sky"
+
+
+def test_malformed_planner_fields_fall_back_safely(monkeypatch):
+    plan = _plan_for(monkeypatch, {
+        "wants_solar_yield": "yes", "wants_crop_yield": "TRUE", "panels": "maybe",
+    })
+    assert plan["wants_solar_yield"] is False
+    assert plan["wants_crop_yield"] is True
+    assert plan["panels"] == "unspecified"
+    assert plan["analysis"] == "crop_unspecified"
+
+
+def test_solar_only_request_stays_solar(monkeypatch):
+    plan = _plan_for(monkeypatch, {
+        "wants_solar_yield": True, "wants_crop_yield": False, "panels": "with",
+    })
+    assert plan["analysis"] == "solar"
 
 
 def test_rag_source_router_can_choose_both_without_keyword_override(monkeypatch):

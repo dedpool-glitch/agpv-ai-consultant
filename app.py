@@ -42,6 +42,7 @@ from constants import (
     SESSION_KEY_QUESTIONNAIRE_STATE,
     SESSION_KEY_USER_PROFILE,
     TURN_TYPE_GATHER_INFO,
+    TURN_TYPE_GENERAL_CHAT,
     TURN_TYPE_RUN_PVMAPS,
     UNAVAILABLE_ARRAY_CONFIGS,
 )
@@ -64,7 +65,11 @@ from services.conversation_log import log_conversation_turn
 from services.expert_estimate_service import run_expert_pvmaps_estimate
 from services.combined_estimate_service import run_combined_estimate
 from services.llm_trace import add_llm_trace
-from services.guided_crop_request import resolve_crop_analysis, resolve_crop_inputs
+from services.guided_crop_request import (
+    is_crop_continuation,
+    resolve_crop_analysis,
+    resolve_crop_inputs,
+)
 from services.guided_simple_estimate_service import run_guided_open_sky_estimate
 from services.run_context import compact_run
 from services.simulation_log import log_simulation_run
@@ -144,19 +149,6 @@ def _chat_api_error_message(error):
         return "The AI service rate limit was reached. Please wait briefly and try again."
     return "The AI service could not respond. Your message has been kept; please try again shortly."
 
-
-def _requests_crop_estimate(message):
-    normalized = " ".join(str(message or "").casefold().split())
-    crop_topic = (
-        "crop yield" in normalized or "grain yield" in normalized
-        or "simple model" in normalized
-        or ("yield" in normalized and any(crop in normalized for crop in CROP_FILES))
-    )
-    new_estimate = any(phrase in normalized for phrase in (
-        "estimate", "calculate", "predict", "simulate", "run ",
-        "what would", "what will", "how much", "what is my", "give me",
-    ))
-    return crop_topic and new_estimate
 
 # Render the forms based on model description provided in pvmaps.json 
 def _render_descriptor_input(field, container=st, disabled=False):
@@ -968,9 +960,14 @@ if question:
                 st.session_state.pop(PENDING_CHAT_QUESTION_KEY, None)
                 st.rerun()
 
+        crop_continuing = is_crop_continuation(
+            plan, st.session_state.get(PENDING_CROP_REQUEST_KEY),
+            resolve_crop_inputs(question, plan, {}),
+        )
+
         if (plan["turn_type"] == TURN_TYPE_GATHER_INFO and plan.get("question")
                 and not st.session_state.get(PENDING_CROP_REQUEST_KEY)
-                and not _requests_crop_estimate(question)):
+                and not plan.get("wants_crop_yield")):
             update_processing_status(PROCESSING_STATUS_TEXT["answer"])
             st.session_state[SESSION_KEY_CHAT_MESSAGES].append({
                 "role": MESSAGE_ROLE_ASSISTANT,
@@ -990,22 +987,13 @@ if question:
             )
 
         elif (
-            (plan["turn_type"] == TURN_TYPE_RUN_PVMAPS and
+            (plan["turn_type"] != TURN_TYPE_GENERAL_CHAT and
              plan.get("analysis") in ("solar_and_crop", "crop_open_sky", "crop_unspecified"))
-            or _requests_crop_estimate(question)
-            or (st.session_state.get(PENDING_CROP_REQUEST_KEY) and
-                "solar only" not in question.casefold() and
-                "just solar" not in question.casefold() and
-                ((plan["turn_type"] == TURN_TYPE_RUN_PVMAPS and
-                  plan.get("analysis") in ("solar_and_crop", "crop_open_sky", "crop_unspecified")) or
-                 plan.get("mentioned_location") or
-                 resolve_crop_analysis(question, {}, {}) != "crop_unspecified" or
-                 resolve_crop_inputs(question, {}).get("crop") or
-                 resolve_crop_inputs(question, {}).get("sowing_date")))
+            or crop_continuing
         ):
             pending_crop = st.session_state.get(PENDING_CROP_REQUEST_KEY) or {}
             crop_inputs = resolve_crop_inputs(question, plan, pending_crop)
-            crop_inputs["analysis"] = resolve_crop_analysis(question, plan, pending_crop)
+            crop_inputs["analysis"] = resolve_crop_analysis(plan, pending_crop, crop_continuing)
             crop_request = pending_crop.get("user_request") or question
             crop_inputs["user_request"] = crop_request
             st.session_state[PENDING_CROP_REQUEST_KEY] = crop_inputs
