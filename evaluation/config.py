@@ -34,6 +34,14 @@ class EvalConfig:
     # Same keys as the "array" block of a PV-MAPS input.
     reference_design: Optional[dict] = None
 
+    # --- Q&A scoring ---
+    # GenAI Studio model used as the judge (confirm with Jabir); must differ
+    # from the answering model (llama4:latest) so the LLM does not grade itself.
+    judge_model: Optional[str] = "qwen3.8:27b"
+    # Second judge, re-scores a sample to check judge agreement.
+    second_judge_model: Optional[str] = "gemma4:26b-a4b"
+    second_judge_sample: float = 0.2
+
     # --- Experiment ---
     setups: tuple = ("random", "llm_only", "llm_rag", "consultant", "consultant_check")
     repeats: int = 3

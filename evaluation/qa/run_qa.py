@@ -50,10 +50,9 @@ def profile_for(item):
 
 def _real_deps():
     """The app's own functions, imported only when actually running."""
-    from constants import SOURCE_TO_COLLECTIONS
     from llm.general_agpv_answerer import answer_general_agpv_question
     from llm.rag_source_router import decide_rag_source
-    from rag.pipeline import retrieve_for_source, search_collection
+    from rag.pipeline import SOURCE_TO_COLLECTIONS, retrieve_for_source, search_collection
 
     def simple_retrieve(source, query):
         chunks = []
