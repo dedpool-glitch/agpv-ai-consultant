@@ -10,3 +10,4 @@ resources/
 .venv/
 .venv-rag-gpu/
 /chroma_db/
+evaluation/results/
