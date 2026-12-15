@@ -8,8 +8,8 @@ what users get.
 Modes:
 - "current": today's app behaviour (llm.recommended_pvmaps_config with the
   crop-aware run context). With use_rag=False it is the "LLM alone" setup.
-- "consultant": planned (assess site -> choose searches -> parameter + reason +
-  source, with the project rules). Not built yet.
+- "consultant": llm/consultant.py (assess site -> its own searches -> each
+  parameter with a reason and citations to excerpts or project rules).
 
 Parameters the user already set (`fixed_params`) are passed in as the current
 PV-MAPS state; the existing prompt keeps them unless the latest message asks to
@@ -44,18 +44,23 @@ class RecommendationRequest:
     use_rag: bool = True
 
 
+def default_retrieve_fn():
+    """The app's research search (papers + books), 2 results per collection."""
+    from constants import RAG_SOURCE_BOTH
+    from rag.pipeline import retrieve_for_source
+
+    def retrieve_fn(query):
+        return retrieve_for_source(RAG_SOURCE_BOTH, query, n_results=2)
+    return retrieve_fn
+
+
 def retrieve_context(run_context, latest_user_message=None, retrieve_fn=None):
     """Same retrieval the app does: several design-topic queries, merged.
 
     Any failure just means no context, as in the app.
     """
     from llm.recommendation_context import build_retrieval_queries, merge_retrieved_chunks
-    if retrieve_fn is None:
-        from constants import RAG_SOURCE_BOTH
-        from rag.pipeline import retrieve_for_source
-
-        def retrieve_fn(query):
-            return retrieve_for_source(RAG_SOURCE_BOTH, query, n_results=2)
+    retrieve_fn = retrieve_fn or default_retrieve_fn()
 
     results_per_query = []
     for query in build_retrieval_queries(run_context, latest_user_message):
@@ -73,7 +78,8 @@ def _starting_state(fixed_params):
     return state
 
 
-def recommend(api_key, request, generate_fn=None, retrieve_fn=None):
+def recommend(api_key, request, generate_fn=None, retrieve_fn=None, llm_fn=None,
+              keep_messages=False):
     """Recommend PV-MAPS parameters for one request.
 
     Returns a dict:
@@ -85,41 +91,77 @@ def recommend(api_key, request, generate_fn=None, retrieve_fn=None):
       retrieved     the retrieved chunks shown to the LLM
       run_context, gen_seconds, raw (the LLM's parsed JSON)
 
-    generate_fn / retrieve_fn can be injected (tests, other models).
+    In consultant mode the result also has `citations` (per parameter),
+    `citation_check` (valid / invalid ids) and `consultant` (assessment,
+    queries, excerpt list).
+
+    generate_fn / retrieve_fn / llm_fn can be injected (tests, other models).
     """
     if request.mode not in MODES:
         raise ValueError(f"unknown mode: {request.mode!r}")
-    if request.mode == MODE_CONSULTANT:
-        raise NotImplementedError("consultant mode is planned, not built yet")
 
     from llm.candidate_config_validator import validate_candidate_config
     from llm.recommendation_context import build_run_context
-    if generate_fn is None:
+    if generate_fn is None and request.mode == MODE_CURRENT:
         from llm.recommended_pvmaps_config import generate_recommended_pvmaps_config
         generate_fn = generate_recommended_pvmaps_config
 
     run_context = build_run_context(request.crop, request.sowing_date, request.user_profile)
     retrieved = (retrieve_context(run_context, request.latest_user_message, retrieve_fn)
-                 if request.use_rag else [])
+                 if request.use_rag and request.mode == MODE_CURRENT else [])
     state = _starting_state(request.fixed_params)
     location_context = request.location_context or {
         "latitude": request.latitude, "longitude": request.longitude,
     }
 
     started = time.perf_counter()
-    raw = generate_fn(
-        api_key,
-        user_profile=request.user_profile,
-        location_context=location_context,
-        conversation_history=request.conversation_history,
-        current_pvmaps_state=state,
-        latest_user_message=request.latest_user_message,
-        retrieved_context=retrieved or None,
-        run_context=run_context,
-    )
+    trace = None
+    if request.mode == MODE_CONSULTANT:
+        import json as _json
+        from constants import PVMAPS_FIELD_SCHEMA
+        from llm.consultant import consult
+        if llm_fn is None:
+            from llm.client import call_llm
+
+            def llm_fn(messages):
+                return call_llm(messages, api_key, temperature=0)
+        raw, retrieved, trace = consult(
+            request, state, run_context, llm_fn,
+            (retrieve_fn or default_retrieve_fn()) if request.use_rag else (lambda q: []),
+            _json.dumps(PVMAPS_FIELD_SCHEMA, indent=2))
+    else:
+        raw = generate_fn(
+            api_key,
+            user_profile=request.user_profile,
+            location_context=location_context,
+            conversation_history=request.conversation_history,
+            current_pvmaps_state=state,
+            latest_user_message=request.latest_user_message,
+            retrieved_context=retrieved or None,
+            run_context=run_context,
+        )
     gen_seconds = time.perf_counter() - started
 
     params, errors = validate_candidate_config(raw)
+    repaired = False
+
+    def _input_errors(candidate_params):
+        from models.pvmaps.input_validator import validate_pvmaps_input
+        from questionnaire.to_pvmaps import build_pvmaps_input_from_questionnaire
+        return validate_pvmaps_input(build_pvmaps_input_from_questionnaire(
+            candidate_params, request.latitude, request.longitude))
+
+    if trace is not None:
+        problems = list(errors) if params is None else _input_errors(params)
+        if problems:
+            from llm.consultant import check_citations, repair
+            fixed = repair(llm_fn, trace["recommend_messages"], raw, problems)
+            if fixed is not None:
+                raw, repaired = fixed, True
+                params, errors = validate_candidate_config(raw)
+                trace["citation_check"] = check_citations(
+                    raw.get("citations"), trace["excerpt_ids"], len(raw.get("assumptions") or []))
+            trace["repair_errors"] = problems
     reasons = (raw or {}).get("justifications") or {} if isinstance(raw, dict) else {}
     llm_sources = (raw or {}).get("parameter_sources") or {} if isinstance(raw, dict) else {}
     sources = {}
@@ -140,7 +182,7 @@ def recommend(api_key, request, generate_fn=None, retrieve_fn=None):
         if input_errors:
             errors, params, pvmaps_input = list(input_errors), None, None
 
-    return {
+    result = {
         "params": params,
         "reasons": {k: reasons.get(k) for k in PARAMETERS},
         "sources": sources,
@@ -151,3 +193,86 @@ def recommend(api_key, request, generate_fn=None, retrieve_fn=None):
         "gen_seconds": round(gen_seconds, 2),
         "raw": raw,
     }
+    if trace is not None:
+        result["citations"] = (raw or {}).get("citations") if isinstance(raw, dict) else None
+        result["citation_check"] = trace.pop("citation_check")
+        messages = trace.pop("recommend_messages", None)
+        if keep_messages:
+            result["_messages"] = messages
+            result["_llm_fn"] = llm_fn
+        result["consultant"] = trace
+        result["repaired"] = repaired
+    return result
+
+
+def _validated(raw, request):
+    """(params, errors, pvmaps_input) for a raw recommendation JSON."""
+    from llm.candidate_config_validator import validate_candidate_config
+    from models.pvmaps.input_validator import validate_pvmaps_input
+    from questionnaire.to_pvmaps import build_pvmaps_input_from_questionnaire
+    params, errors = validate_candidate_config(raw)
+    if params is None:
+        return None, list(errors), None
+    pvmaps_input = build_pvmaps_input_from_questionnaire(params, request.latitude, request.longitude)
+    problems = validate_pvmaps_input(pvmaps_input)
+    if problems:
+        return None, list(problems), None
+    return params, [], pvmaps_input
+
+
+def recommend_with_check(api_key, request, simulate_fn, metrics_fn, threshold,
+                         max_rounds=3, retrieve_fn=None, llm_fn=None):
+    """Consultant recommendation followed by the check-and-revise loop.
+
+    simulate_fn(pvmaps_input) -> run dict; metrics_fn(pvmaps_input, pv, crop) -> metrics.
+    Returns the first recommend() result plus "check": the loop's history and the
+    best design (params, metrics, passed).
+    """
+    import json as _json
+    import time as _time
+    from llm.check_revise import check_and_revise
+    from llm.consultant import _parse, check_citations, repair
+
+    request.mode = MODE_CONSULTANT
+    first = recommend(api_key, request, retrieve_fn=retrieve_fn, llm_fn=llm_fn, keep_messages=True)
+    conversation = list(first.pop("_messages") or [])
+    llm_fn = first.pop("_llm_fn")
+    excerpt_ids = first["consultant"]["excerpt_ids"]
+    started = _time.perf_counter()
+
+    def revise(previous_raw, feedback):
+        conversation.extend([{"role": "assistant", "content": _json.dumps(previous_raw)},
+                             {"role": "user", "content": feedback}])
+        raw = _parse(llm_fn(conversation))
+        if raw is None:
+            return None
+        params, errors, pvmaps_input = _validated(raw, request)
+        if errors:
+            fixed = repair(llm_fn, conversation, raw, errors)
+            if fixed is None:
+                return None
+            raw = fixed
+            params, errors, pvmaps_input = _validated(raw, request)
+            if errors:
+                return None
+        return {"params": params, "pvmaps_input": pvmaps_input, "raw": raw,
+                "reasons": raw.get("justifications") or {},
+                "citation_check": check_citations(raw.get("citations"), excerpt_ids,
+                                                  len(raw.get("assumptions") or []))}
+
+    current_input = {"value": first.get("pvmaps_input")}
+
+    def simulate_params(params):
+        # simulate the exact input the recommender built for these params
+        return simulate_fn(current_input["value"])
+
+    def revise_and_track(previous_raw, feedback):
+        result = revise(previous_raw, feedback)
+        current_input["value"] = result["pvmaps_input"] if result else None
+        return result
+
+    loop = check_and_revise(first, simulate_params, metrics_fn, revise_and_track,
+                            threshold, max_rounds)
+    loop["loop_seconds"] = round(_time.perf_counter() - started, 2)
+    first["check"] = loop
+    return first

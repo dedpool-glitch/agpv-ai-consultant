@@ -43,7 +43,7 @@ class EvalConfig:
     second_judge_sample: float = 0.2
 
     # --- Experiment ---
-    setups: tuple = ("random", "llm_only", "llm_rag", "consultant", "consultant_check")
+    setups: tuple = ("random", "llm_only", "llm_rag", "consultant", "consultant_check", "search_only")
     repeats: int = 3
     base_seed: int = 2026
 

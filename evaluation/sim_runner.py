@@ -104,7 +104,11 @@ def simulate(farm, design, mode=MODE_PV_AND_CROP, use_cache=True):
     Returns a dict with the input, PV and crop summaries, seconds and cache info.
     Raises ValueError if the design fails the app's own input validation.
     """
-    pvmaps_input = build_input(farm, design)
+    return simulate_input(farm, build_input(farm, design), mode, use_cache)
+
+
+def simulate_input(farm, pvmaps_input, mode=MODE_PV_AND_CROP, use_cache=True):
+    """Simulate an exact PV-MAPS input (e.g. recommend()["pvmaps_input"])."""
     errors = validate_pvmaps_input(pvmaps_input)
     if errors:
         raise ValueError(f"invalid design for {farm.get('farm_id')}: {errors}")
