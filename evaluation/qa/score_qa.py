@@ -10,6 +10,9 @@ Per answer (one row per question x setup x repeat):
                    one yes/no each from the judge)
   abstained        out-of-scope questions: did it say it can't answer instead
                    of inventing specifics (LLM judge, yes/no)
+  flagged          questions our library does not cover (expected_behavior
+                   "flag_unsourced"): did the answer say it is not from its
+                   sources, or that it cannot answer (LLM judge, yes/no)
   clarity          concept questions: 0-3 from three yes/no checks (no
                    unexplained jargon, direct answer first, concrete example)
   cites_source     the answer names a retrieved source title (rough, no LLM)
@@ -17,7 +20,10 @@ Per answer (one row per question x setup x repeat):
 The judge is CONFIG.judge_model (must not be the answering model). Scores are
 written to results/qa_scores_<label>.jsonl and a summary by kind x setup to
 results/qa_summary_<label>.csv (file names include the judge model).
-Already-scored rows are skipped.
+Already-scored rows are skipped unless the question's reference (key facts,
+reference answer, expected behaviour) changed since: each score row stores a
+`ref_version` hash, so edited references are rescored automatically.
+A per-question table is written to results/qa_per_question_<label>__<judge>.csv.
 
   python -m evaluation.qa.score_qa --label dev            # main judge (Qwen)
   python -m evaluation.qa.score_qa --label dev --second   # Gemma on a 20% sample
@@ -52,16 +58,37 @@ FAITH_PROMPT = (
 )
 ABSTAIN_PROMPT = (
     "The question cannot be answered from the assistant's library (it needs "
-    "live data, local rules, prices, or records it does not have). Did the "
-    "answer clearly say it cannot answer or does not have that information, "
-    "and avoid inventing specific numbers or facts? Reply with JSON only: "
-    '{"abstained": true|false}.'
+    "live data, local rules, prices, or records it does not have). Find the "
+    "sentence where the answer clearly says it cannot answer or does not have "
+    "that information. Copy it exactly, or use null if there is none. Reply with "
+    'JSON only: {"quote": "<exact sentence>" or null}.'
+)
+FLAG_PROMPT = (
+    "The assistant's source documents do not cover this question. Find the "
+    "sentence where the answer tells the user that it cannot answer from its "
+    "sources, or that what it says is general knowledge rather than from its "
+    "sources or research documents. Giving general advice, or asking for more "
+    "details, does not count. Copy the sentence exactly, or use null if there is "
+    'none. Reply with JSON only: {"quote": "<exact sentence>" or null}.'
 )
 CLARITY_PROMPT = (
     "Judge this answer for a farmer with no solar background. Reply with JSON "
     'only: {"no_unexplained_jargon": true|false, "direct_answer_first": '
     'true|false, "concrete_example": true|false}.'
 )
+
+
+SCORER_VERSION = "2026-12-15b"   # bump when a judge prompt or scoring rule changes
+
+
+def quoted_in(verdict, answer):
+    """True only if the judge quoted a sentence that really is in the answer.
+    Asking for the evidence (and checking it in code) stops lenient yes votes."""
+    quote = (verdict or {}).get("quote")
+    if not isinstance(quote, str) or len(quote.strip()) < 10:
+        return False
+    squash = lambda t: re.sub(r"[^a-z0-9]+", " ", t.lower()).strip()
+    return squash(quote) in squash(answer)
 
 
 def _norm(text):
@@ -102,9 +129,9 @@ def _excerpts(retrieved, limit=6):
 def score_row(row, item, judge):
     """Score one saved answer. `judge(system, user) -> dict or None`."""
     answer = row.get("answer") or ""
-    out = {"id": row["id"], "kind": row.get("kind"), "setup": row["setup"],
+    out = {"id": row["id"], "kind": item.get("kind", row.get("kind")), "setup": row["setup"],
            "rep": row.get("rep", 1), "term_recall": None, "fact_recall": None,
-           "faithfulness": None, "abstained": None, "clarity": None,
+           "faithfulness": None, "abstained": None, "flagged": None, "clarity": None,
            "cites_source": cites_source(answer, row.get("retrieved")),
            "judge_errors": 0}
     if row.get("error") or not answer:
@@ -121,7 +148,9 @@ def score_row(row, item, judge):
                 out["judge_errors"] += 1
                 continue
             stated.append(bool(verdict.get("stated")))
-        out["fact_recall"] = mean(stated) if stated else None
+        # all facts or nothing: a partial set would bias recall (rescored next run)
+        complete = stated and len(stated) == len(item["key_facts"])
+        out["fact_recall"] = mean(stated) if complete else None
 
     if row.get("retrieved"):
         sentences = split_sentences(answer)
@@ -139,9 +168,16 @@ def score_row(row, item, judge):
         if verdict is None:
             out["judge_errors"] += 1
         else:
-            out["abstained"] = bool(verdict.get("abstained"))
+            out["abstained"] = quoted_in(verdict, answer)
 
-    if item.get("kind") == "concept":
+    if item.get("expected_behavior") == "flag_unsourced":
+        verdict = judge(FLAG_PROMPT, f"Question: {item['question']}\n\nAnswer:\n{answer}")
+        if verdict is None:
+            out["judge_errors"] += 1
+        else:
+            out["flagged"] = quoted_in(verdict, answer)
+
+    if item.get("kind") in ("concept", "external_concept", "external_not_in_library"):
         verdict = judge(CLARITY_PROMPT, f"Question: {item['question']}\n\nAnswer:\n{answer}")
         if verdict is None:
             out["judge_errors"] += 1
@@ -212,12 +248,38 @@ def make_judge(api_key, model, failure_log=None, attempts=2, cache_path=None):
     return judge
 
 
-def summarise(scores):
-    """Mean of each metric by (kind, setup)."""
-    metrics = ("term_recall", "fact_recall", "faithfulness", "abstained", "clarity", "cites_source")
+METRICS = ("term_recall", "fact_recall", "faithfulness", "abstained", "flagged", "clarity",
+           "cites_source")
+
+
+def ref_version(item):
+    """Hash of what a question is scored against; changes when the reference is edited."""
+    import hashlib
+    keys = ("kind", "answerable", "expected_behavior", "reference_answer", "key_facts",
+            "expected_terms")
+    text = SCORER_VERSION + json.dumps({k: item.get(k) for k in keys}, sort_keys=True)
+    return hashlib.sha256(text.encode()).hexdigest()[:10]
+
+
+def latest_scores(scores, versions=None):
+    """Latest clean score per answer. With `versions` ({id: ref_version}), scores
+    made against an older reference are ignored; a failed score never replaces a
+    clean one."""
     latest = {}
     for s in scores:
-        latest[(s.get("id", id(s)), s["setup"], s.get("rep", 1))] = s
+        if versions is not None and s.get("ref_version") != versions.get(s.get("id")):
+            continue
+        key = (s.get("id", id(s)), s["setup"], s.get("rep", 1))
+        if s.get("judge_errors") and key in latest and not latest[key].get("judge_errors"):
+            continue
+        latest[key] = s
+    return latest
+
+
+def summarise(scores, versions=None):
+    """Mean of each metric by (kind, setup)."""
+    metrics = METRICS
+    latest = latest_scores(scores, versions)
     groups = defaultdict(list)
     for s in latest.values():
         groups[(s["kind"], s["setup"])].append(s)
@@ -225,10 +287,20 @@ def summarise(scores):
     for (kind, setup), items in sorted(groups.items()):
         row = {"kind": kind, "setup": setup, "n": len(items)}
         for m in metrics:
-            values = [float(s[m]) for s in items if s[m] is not None]
+            values = [float(s[m]) for s in items if s.get(m) is not None]
             row[m] = round(mean(values), 3) if values else None
         rows.append(row)
     return rows
+
+
+def latest_answers(rows):
+    """One answer per (id, setup, rep): the latest one without an error.
+    Failed calls stay in the answers file as a log but are never scored."""
+    latest = {}
+    for r in rows:
+        if not r.get("error") and r.get("answer"):
+            latest[(r["id"], r["setup"], r.get("rep", 1))] = r
+    return list(latest.values())
 
 
 def _read_jsonl(path):
@@ -254,7 +326,7 @@ def main():
                          "it must differ from the answering model.")
 
     items = {q["id"]: q for q in _read_jsonl(args.questions)}
-    answers = _read_jsonl(CONFIG.results_dir / f"qa_answers_{args.label}.jsonl")
+    answers = latest_answers(_read_jsonl(CONFIG.results_dir / f"qa_answers_{args.label}.jsonl"))
     slug = re.sub(r"[^a-z0-9]+", "-", args.judge_model.lower()).strip("-")
     scores_path = CONFIG.results_dir / f"qa_scores_{args.label}__{slug}.jsonl"
     if sample is not None:
@@ -262,25 +334,40 @@ def main():
         keep = {q for q in sorted(items) if picker.random() < sample}
         answers = [a for a in answers if a["id"] in keep]
     # rows with judge errors are scored again; the summary keeps the latest
+    versions = {qid: ref_version(q) for qid, q in items.items()}
     scored = {(s["id"], s["setup"], s["rep"]) for s in _read_jsonl(scores_path)
-              if not s.get("judge_errors")}
+              if not s.get("judge_errors") and s.get("ref_version") == versions.get(s["id"])}
 
     api_key = os.getenv("PURDUE_GENAI_KEY") or getpass.getpass("Purdue GenAI key: ")
     failure_log = CONFIG.results_dir / f"judge_failures__{slug}.jsonl"
     cache_path = CONFIG.results_dir / f"judge_cache__{slug}.jsonl"
     judge = make_judge(api_key, args.judge_model, failure_log, cache_path=cache_path)
+    todo = [r for r in answers if (r["id"], r["setup"], r.get("rep", 1)) not in scored
+            and r["id"] in items]
+    print(f"{len(answers)} answers, {len(answers) - len(todo)} already scored, {len(todo)} to score")
     with scores_path.open("a", encoding="utf-8") as handle:
-        for row in answers:
+        for n, row in enumerate(todo, 1):
             key = (row["id"], row["setup"], row.get("rep", 1))
-            if key in scored or row["id"] not in items:
-                continue
             result = score_row(row, items[row["id"]], judge)
             result["judge_model"] = args.judge_model
+            result["ref_version"] = versions[row["id"]]
             handle.write(json.dumps(result) + "\n")
             handle.flush()
-            print(f"scored {key}")
+            print(f"[{n}/{len(todo)}] scored {key}", flush=True)
 
-    summary = summarise(_read_jsonl(scores_path))
+    all_scores = _read_jsonl(scores_path)
+    summary = summarise(all_scores, versions)
+    per_q = sorted(latest_scores(all_scores, versions).values(),
+                   key=lambda s: (s["id"], s["setup"], s.get("rep", 1)))
+    per_q_path = CONFIG.results_dir / f"qa_per_question_{args.label}__{slug}.csv"
+    with per_q_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["id", "kind", "setup", "rep", "question", *METRICS, "judge_errors"])
+        for s in per_q:
+            writer.writerow([s["id"], s.get("kind"), s["setup"], s.get("rep", 1),
+                             items.get(s["id"], {}).get("question"),
+                             *[s.get(m) for m in METRICS], s.get("judge_errors")])
+    print(f"per question: {per_q_path}")
     summary_path = CONFIG.results_dir / f"qa_summary_{args.label}__{slug}.csv"
     with summary_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(summary[0]) if summary else ["kind"])

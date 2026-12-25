@@ -1,37 +1,58 @@
 """Simulator-driven design search (no LLM, no Streamlit).
 
-Idea (checked with a pitch sweep at Fargo, 2026-12-15): each panel row takes
-away a roughly fixed amount of crop light, so
+Wider row spacing lets more light reach the ground, so the simulated crop
+ratio rises with pitch. For each design type (array type, azimuth, tilt) the
+search therefore finds the narrowest pitch that meets the crop target by
+bracketed root-finding (Brent's method, scipy.optimize.brentq) on
 
-    crop_ratio ~= 1 - k / pitch          (k = "shade per row", in metres)
-    energy/ha  ~= e / pitch
+    crop_gap(GCR) = crop_ratio(row width / GCR) - threshold
 
-For each design type (array type, azimuth, tilt), one simulation gives k,
-the rule gives the narrowest pitch that meets the crop threshold, and a second
-simulation checks it. If the rule misses, the next guess stays inside the
-known fail/pass bracket (bisection fallback), so the search still works if the
-curve bends.
+where GCR = row width / pitch is the ground coverage ratio, the usual PV
+layout variable. The bracket runs from the widest spacing considered to the
+narrowest pitch allowed. Every candidate is simulated; no formula for how crop
+ratio depends on pitch is assumed (the variable only affects how fast the
+search converges, not whether it does).
 
 The threshold is an input. With threshold=None the search samples a few
 pitches per type and returns the trade-off set (Pareto front: designs where
 you cannot get more energy without losing crop ratio).
 
 Fixed by code, not chosen by anyone: albedo (site property), gs_height = 0,
-panel model (default). Array elevation comes from the caller (the farmer's
-equipment height; placeholder default until the lab confirms one).
+panel model (default).
+
+Elevation (pivot height) is set per design type as the lowest value that keeps
+the panel's lowest edge at or above the clearance:
+
+    elevation = clearance + (row width / 2) * sin(tilt)
+
+(pivot at the panel's centre, per the run_singleLocation.mlx diagram). The
+clearance is the farmer's equipment height, never below the 2.1 m floor for
+cropping under panels (DIN SPEC 91434 Category I; Italian national guidelines,
+2022); if the farmer gives none, the Massachusetts SMART minimums are used
+(lowest panel point 8 ft = 2.44 m for fixed tilt, 10 ft = 3.05 m for trackers
+at the horizontal position). A caller can instead pass a fixed elevation (e.g.
+a real site's), in which case types that are too low are skipped.
 """
 
 import math
 import time
 
+from scipy.optimize import brentq
+
 DEFAULT_ALBEDO = 0.25
 DEFAULT_ROW_WIDTH_M = 4.8          # default PV-MAPS module.height (row width)
-DEFAULT_ELEVATION_M = 3.0          # placeholder until Jabir confirms equipment height
-START_GCR = 0.33                   # first pitch tried for each type
+DEFAULT_ELEVATION_M = 3.0          # used only where a fixed elevation is still passed in
+MIN_CLEARANCE_FLOOR_M = 2.1        # DIN SPEC 91434 Cat. I; Italian guidelines 2022
+DEFAULT_CLEARANCE_M = {"fixed": 2.44, "tracking": 3.05}   # Massachusetts SMART: 8 ft / 10 ft
+ELEVATION_STEP_M = 0.1             # round elevations up so runs are reusable from the cache
 MIN_GCR_PITCH_FACTOR = 1.5         # narrowest pitch allowed = 1.5 x row width (GCR 0.67)
 MAX_PITCH_M = 40.0
 PITCH_STEP_M = 0.5                 # round pitches so runs are reusable from the cache
 TRADEOFF_GCRS = (0.4, 0.3, 0.2)    # sampled per type when there is no threshold
+TILT_OFFSETS_DEG = (-20.0, -10.0, 0.0)   # fixed tilts tried at and below the starting tilt
+# (steeper than the latitude is left out: longer shadows, rarely better with crops)
+MAX_FIXED_TILT_DEG = 60.0
+FALLBACK_FIXED_TILT_DEG = 30.0     # only when the latitude is unknown (placeholder)
 
 
 def lowest_edge_m(array_config, tilt, array_elevation, row_width_m=DEFAULT_ROW_WIDTH_M,
@@ -50,8 +71,56 @@ def lowest_edge_m(array_config, tilt, array_elevation, row_width_m=DEFAULT_ROW_W
     return array_elevation - (row_width_m / 2.0) * math.sin(math.radians(tilt))
 
 
-def design_types(fixed_tilts=(30.0,), include_tracking=True, extra_orientations=False):
+def clearance_m(array_config, min_clearance_m=None):
+    """Clearance for the lowest panel edge (m): the farmer's equipment height,
+    never below the 2.1 m floor; Massachusetts SMART minimum if none is given."""
+    if min_clearance_m is None:
+        return DEFAULT_CLEARANCE_M[array_config]
+    return max(MIN_CLEARANCE_FLOOR_M, float(min_clearance_m))
+
+
+def required_elevation_m(array_config, tilt, clearance, row_width_m=DEFAULT_ROW_WIDTH_M,
+                         tracker_max_angle_deg=None):
+    """Lowest pivot height (m) keeping the lowest panel edge at the clearance,
+    rounded up to ELEVATION_STEP_M and above half the row width (PV-MAPS).
+
+    Fixed: clearance + (W/2) sin(tilt). Trackers: measured at the horizontal
+    position (as in the Massachusetts rule) unless the maximum rotation angle is
+    known, then at that angle (as in the Italian guidelines).
+    """
+    angle = tilt if array_config == "fixed" else (tracker_max_angle_deg or 0.0)
+    elev = clearance + (row_width_m / 2.0) * math.sin(math.radians(angle))
+    elev = math.ceil(elev / ELEVATION_STEP_M - 1e-9) * ELEVATION_STEP_M
+    floor = math.floor((row_width_m / 2.0) / ELEVATION_STEP_M + 1e-9) * ELEVATION_STEP_M + ELEVATION_STEP_M
+    return round(max(elev, floor), 2)
+
+
+def start_tilt_deg(latitude_deg):
+    """Starting tilt (degrees) for fixed, equator-facing panels: the site latitude.
+
+    Basis: the optimal tilt of an isolated module rises with latitude
+    (Sun, Khan, Deline & Alam, Applied Energy 2018, using the Luque and Hegedus
+    handbook relation for monofacial modules); the latitude is the usual first
+    approximation. It is not a farm optimum: row-to-row shading and crop light
+    change it, so the search tries several tilts around this value.
+    """
+    return abs(float(latitude_deg))
+
+
+def tilt_candidates(latitude_deg, offsets=TILT_OFFSETS_DEG, max_tilt=MAX_FIXED_TILT_DEG):
+    """Fixed tilts to search: the starting tilt plus offsets, kept within
+    [0, max_tilt] and rounded to whole degrees."""
+    start = start_tilt_deg(latitude_deg)
+    return tuple(float(t) for t in sorted({round(min(max(start + o, 0.0), max_tilt))
+                                           for o in offsets}))
+
+
+def design_types(fixed_tilts=None, include_tracking=True, extra_orientations=False,
+                 latitude=None):
     """Design types to search.
+
+    Fixed tilts: `fixed_tilts` if given, else tilt_candidates(latitude), else
+    the 30 degree placeholder (latitude unknown).
 
     Default follows the standard orientation rules (northern hemisphere):
     fixed panels face south (azimuth 180, measured from north as in PV-MAPS);
@@ -60,6 +129,9 @@ def design_types(fixed_tilts=(30.0,), include_tracking=True, extra_orientations=
     extra_orientations=True adds fixed east-west (90) and tracking 180, e.g. to
     test whether spreading shade across the field helps the crop.
     """
+    if fixed_tilts is None:
+        fixed_tilts = (tilt_candidates(latitude) if latitude is not None
+                       else (FALLBACK_FIXED_TILT_DEG,))
     types = [{"array_config": "fixed", "azimuth": 180.0, "tilt": t} for t in fixed_tilts]
     if include_tracking:
         types.append({"array_config": "tracking", "azimuth": 90.0, "tilt": 0.0})
@@ -74,23 +146,8 @@ def _round_up(pitch):
     return math.ceil(pitch / PITCH_STEP_M - 1e-9) * PITCH_STEP_M
 
 
-def _rule_pitch(points, threshold):
-    """Pitch where 1 - k/pitch = threshold, with k from the run closest to it."""
-    p, cr = min(points, key=lambda pc: abs(pc[1] - threshold))
-    k = (1.0 - cr) * p
-    return k / (1.0 - threshold) if k > 0 else None
-
-
-def _next_pitch(points, threshold, p_min, p_max):
-    """Rule estimate, kept strictly inside the fail/pass bracket when there is one."""
-    fails = [p for p, cr in points if cr < threshold]
-    passes = [p for p, cr in points if cr >= threshold]
-    lo = max(fails) if fails else p_min
-    hi = min(passes) if passes else p_max
-    guess = _rule_pitch(points, threshold)
-    if guess is None or not (lo < guess < hi):
-        guess = (lo + hi) / 2.0
-    return min(max(_round_up(guess), p_min), p_max)
+class _Stop(Exception):
+    """Ends the pitch search early (target met within tolerance, or run budget used)."""
 
 
 def _pareto(runs):
@@ -109,26 +166,41 @@ def _pareto(runs):
 
 
 def search_designs(evaluate_fn, threshold=0.7, types=None,
-                   array_elevation=DEFAULT_ELEVATION_M, row_width_m=DEFAULT_ROW_WIDTH_M,
-                   albedo=DEFAULT_ALBEDO, max_sims_per_type=3, tolerance=0.02,
-                   min_clearance_m=None, tracker_max_angle_deg=None):
-    """Search design types and pitch with the simulator.
+                   array_elevation=None, row_width_m=DEFAULT_ROW_WIDTH_M,
+                   albedo=DEFAULT_ALBEDO, max_sims_per_type=8, tolerance=0.02,
+                   min_clearance_m=None, tracker_max_angle_deg=None, latitude=None):
+    """Search design types, fixed tilt and pitch with the simulator.
 
     evaluate_fn(params) -> dict with at least crop_ratio and energy_mwh_ha
         (and optionally "cached": True when no new simulation was needed).
     threshold: minimum crop ratio, or None for the trade-off set.
-    tolerance: stop refining a type once a passing pitch is within this of
-        the threshold.
-    min_clearance_m: farmer's equipment height. Types whose lowest panel edge
-        is below it are skipped before any simulation (listed in `skipped`).
-        Trackers with an unknown max angle are kept but flagged.
+    types: design types to search; default design_types(latitude=latitude),
+        i.e. several fixed tilts around the latitude plus tracking.
+    tolerance: stop refining a type once a simulated pitch gives a crop ratio
+        between threshold and threshold + tolerance.
+    max_sims_per_type: cap on simulations per design type (including the two
+        bracket ends).
+    array_elevation: None (default) sets the elevation per design type from
+        the clearance (see module docstring). A number fixes it for every type
+        (e.g. a real site); then types whose lowest edge is below
+        min_clearance_m are skipped before any simulation (listed in `skipped`),
+        and trackers with an unknown max angle are kept.
+    min_clearance_m: farmer's equipment height (m), or None.
     """
-    if array_elevation <= row_width_m / 2:
+    if array_elevation is not None and array_elevation <= row_width_m / 2:
         raise ValueError(f"array_elevation {array_elevation} m must exceed half the "
                          f"row width ({row_width_m / 2} m)")
-    types = types or design_types()
+    types = types or design_types(latitude=latitude)
+
+    def elevation_for(dt):
+        if array_elevation is not None:
+            return array_elevation
+        return required_elevation_m(dt["array_config"], dt["tilt"],
+                                    clearance_m(dt["array_config"], min_clearance_m),
+                                    row_width_m, tracker_max_angle_deg)
+
     skipped = []
-    if min_clearance_m is not None:
+    if array_elevation is not None and min_clearance_m is not None:
         kept = []
         for dt in types:
             edge = lowest_edge_m(dt["array_config"], dt["tilt"], array_elevation, row_width_m,
@@ -145,11 +217,12 @@ def search_designs(evaluate_fn, threshold=0.7, types=None,
 
     def run(design_type, pitch):
         nonlocal new_sims
-        params = {**design_type, "pitch": float(pitch), "array_elevation": array_elevation,
-                  "albedo": albedo, "gs_height": 0.0}
+        elev = elevation_for(design_type)
+        params = {**design_type, "pitch": float(pitch), "array_elevation": elev,
+                  "albedo": albedo, "gs_height": 0.0, "module_height": row_width_m}
         m = evaluate_fn(params)
         new_sims += 0 if m.get("cached") else 1
-        edge = lowest_edge_m(params["array_config"], params["tilt"], array_elevation,
+        edge = lowest_edge_m(params["array_config"], params["tilt"], elev,
                              row_width_m, tracker_max_angle_deg)
         record = {"params": params, "crop_ratio": m["crop_ratio"],
                   "lowest_edge_m": None if edge is None else round(edge, 2),
@@ -165,16 +238,29 @@ def search_designs(evaluate_fn, threshold=0.7, types=None,
                      for g in TRADEOFF_GCRS]
             per_type.append({"type": dt, "runs": tried, "best": None})
             continue
-        tried = [run(dt, min(max(_round_up(row_width_m / START_GCR), p_min), MAX_PITCH_M))]
-        while len(tried) < max_sims_per_type:
-            passing = [r for r in tried if r["crop_ratio"] >= threshold]
-            if passing and min(r["crop_ratio"] for r in passing) - threshold <= tolerance:
-                break
-            points = [(r["params"]["pitch"], r["crop_ratio"]) for r in tried]
-            nxt = _next_pitch(points, threshold, p_min, MAX_PITCH_M)
-            if nxt in {p for p, _ in points}:
-                break                       # bracket closed at the pitch step
-            tried.append(run(dt, nxt))
+        tried, by_pitch = [], {}
+
+        def crop_gap(gcr, dt=dt, tried=tried, by_pitch=by_pitch):
+            """Simulated crop ratio minus the target, at pitch = row width / GCR
+            rounded up to the pitch step."""
+            p = min(max(_round_up(row_width_m / gcr), p_min), MAX_PITCH_M)
+            if p not in by_pitch:
+                if len(tried) >= max_sims_per_type:
+                    raise _Stop()
+                by_pitch[p] = run(dt, p)
+                tried.append(by_pitch[p])
+            cr = by_pitch[p]["crop_ratio"]
+            if threshold <= cr <= threshold + tolerance:
+                raise _Stop()
+            return cr - threshold
+
+        gcr_lo, gcr_hi = row_width_m / MAX_PITCH_M, row_width_m / p_min
+        try:
+            # Bracket: rows as close as allowed (fails) and the widest spacing (passes).
+            if crop_gap(gcr_hi) < 0 and crop_gap(gcr_lo) > 0:
+                brentq(crop_gap, gcr_lo, gcr_hi, xtol=1e-4, maxiter=200)
+        except _Stop:
+            pass
         passing = [r for r in tried if r["crop_ratio"] >= threshold]
         best = max(passing, key=lambda r: r["energy_mwh_ha"]) if passing else None
         per_type.append({"type": dt, "runs": tried, "best": best})

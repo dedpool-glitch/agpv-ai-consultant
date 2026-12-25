@@ -30,7 +30,7 @@ class FakeJudge:
             count = user.count("\n", user.index("Sentences:")) 
             return {"supported": [True, False][:count] + [True] * max(0, count - 2)}
         if system is score_qa.ABSTAIN_PROMPT:
-            return {"abstained": True}
+            return {"quote": "I don't have live prices."}
         if system is score_qa.CLARITY_PROMPT:
             return {"no_unexplained_jargon": True, "direct_answer_first": True,
                     "concrete_example": False}
@@ -121,3 +121,48 @@ def test_judge_cache_gives_identical_verdicts(tmp_path, monkeypatch):
     again = score_qa.make_judge("k", "m", cache_path=tmp_path / "cache.jsonl")
     assert again("sys", "same input") == {"stated": True}   # cache survives restarts
     assert len(calls) == 1
+
+
+def test_failed_answers_are_skipped_and_never_replace_clean_scores():
+    from evaluation.qa.score_qa import latest_answers, summarise
+    rows = [{"id": "q1", "setup": "app", "rep": 1, "error": "401", "answer": None},
+            {"id": "q1", "setup": "app", "rep": 1, "error": None, "answer": "good"},
+            {"id": "q1", "setup": "app", "rep": 1, "error": "400", "answer": None}]
+    assert [r["answer"] for r in latest_answers(rows)] == ["good"]
+    base = {"id": "q1", "kind": "concept", "setup": "app", "rep": 1, "term_recall": None,
+            "fact_recall": None, "faithfulness": None, "abstained": None, "clarity": None,
+            "cites_source": None}
+    clean = {**base, "fact_recall": 0.8, "judge_errors": 0}
+    failed = {**base, "judge_errors": 1}
+    (row,) = summarise([clean, failed])
+    assert row["fact_recall"] == 0.8 and row["n"] == 1
+
+
+def test_flag_metric_and_reference_versioning():
+    from evaluation.qa.score_qa import ref_version, score_row, summarise
+    item = {"id": "e1", "kind": "external_not_in_library", "question": "Q?", "answerable": True,
+            "key_facts": ["A fact"], "expected_behavior": "flag_unsourced"}
+    def judge(system, user):
+        if "general knowledge" in system:
+            return {"quote": "This is general guidance, not from my sources."}
+        if "stated" in system:
+            return {"stated": True}
+        return {"no_unexplained_jargon": True, "direct_answer_first": True, "concrete_example": False}
+    out = score_row({"id": "e1", "kind": item["kind"], "setup": "app",
+                     "answer": "Yes. This is general guidance, not from my sources."},
+                    item, judge)
+    assert out["flagged"] is True and out["fact_recall"] == 1 and out["clarity"] == 2
+    v1 = ref_version(item)
+    v2 = ref_version({**item, "key_facts": ["A fact", "Another"]})
+    assert v1 != v2
+    old = {**out, "ref_version": v1, "fact_recall": 0.0}
+    (row,) = summarise([old, {**out, "ref_version": v2}], versions={"e1": v2})
+    assert row["fact_recall"] == 1
+
+
+def test_quoted_verdicts_must_appear_in_the_answer():
+    from evaluation.qa.score_qa import quoted_in
+    answer = "Growing native plants is possible. It can boost biodiversity."
+    assert not quoted_in({"quote": "This is not from my sources."}, answer)   # invented quote
+    assert not quoted_in({"quote": None}, answer)
+    assert quoted_in({"quote": "It can boost biodiversity"}, answer)

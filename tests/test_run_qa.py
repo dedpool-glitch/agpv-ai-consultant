@@ -64,3 +64,13 @@ def test_rerun_skips_finished_rows(tmp_path):
     assert (first, second) == (2, 0)
     rows = [json.loads(line) for line in out.read_text().splitlines()]
     assert {r["setup"] for r in rows} == {"llm_only", "app"}
+
+
+def test_external_set_builds_and_uses_farmer_profile():
+    from evaluation.qa.build_external_set import build
+    from evaluation.qa.run_qa import FARMER_PROFILE, profile_for
+    items = build()
+    assert items and all(i["id"].startswith("ext_") for i in items)
+    for i in items:
+        assert profile_for(i) is FARMER_PROFILE
+        assert i["key_facts"] and i["expected_behavior"] in ("answer", "flag_unsourced")

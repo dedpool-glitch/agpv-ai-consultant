@@ -18,6 +18,8 @@ docling==2.113.0
 docling-core==2.87.1
 # Tabular data handling
 pandas==2.3.3
+# Root-finding for the design search (Brent's method, services/design_search.py)
+scipy==1.15.3
 # Downloadable simulation workbook
 openpyxl==3.1.5
 # Used indirectly by chromadb/docling for embeddings

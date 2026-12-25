@@ -1,0 +1,21 @@
+farm_id,state,place,lat,lon,sowing_date,usda_most_active_planting,weather_year
+iowa_ames,IA,Ames,42.03,-93.62,2023-05-06,Apr 25 - May 18,2023
+nebraska_kearney,NE,Kearney,40.7,-99.08,2023-05-06,Apr 27 - May 15,2023
+minnesota_morris,MN,Morris,45.59,-95.91,2023-05-07,Apr 26 - May 19,2023
+south_dakota_brookings,SD,Brookings,44.31,-96.8,2023-05-14,May 2 - May 27,2023
+wisconsin_arlington,WI,Arlington,43.34,-89.38,2023-05-14,May 2 - May 27,2023
+michigan_east_lansing,MI,East Lansing,42.73,-84.48,2023-05-14,May 1 - May 27,2023
+ohio_wooster,OH,Wooster,40.8,-81.94,2023-05-09,Apr 24 - May 24,2023
+kansas_manhattan,KS,Manhattan,39.18,-96.57,2023-04-30,Apr 15 - May 15,2023
+kentucky_lexington,KY,Lexington,38.04,-84.5,2023-05-04,Apr 14 - May 24,2023
+tennessee_jackson,TN,Jackson,35.61,-88.81,2023-04-22,Apr 5 - May 10,2023
+north_carolina_kinston,NC,Kinston,35.26,-77.58,2023-04-17,Apr 10 - Apr 25,2023
+georgia_tifton,GA,Tifton,31.45,-83.51,2023-04-06,Mar 22 - Apr 21,2023
+texas_college_station,TX,College Station,30.63,-96.33,2023-04-07,Mar 8 - May 7,2023
+colorado_fort_collins,CO,Fort Collins,40.59,-105.08,2023-05-09,Apr 28 - May 20,2023
+california_davis,CA,Davis,38.54,-121.74,2023-05-16,Apr 1 - Jul 1,2023
+washington_pasco,WA,Pasco,46.24,-119.1,2023-05-05,Apr 20 - May 20,2023
+pennsylvania_state_college,PA,State College,40.79,-77.86,2023-05-17,May 10 - May 25,2023
+new_york_ithaca,NY,Ithaca,42.44,-76.5,2023-05-24,May 4 - Jun 13,2023
+mississippi_stoneville,MS,Stoneville,33.42,-90.91,2023-04-10,Mar 24 - Apr 27,2023
+delaware_georgetown,DE,Georgetown,38.69,-75.39,2023-05-08,Apr 30 - May 16,2023

@@ -13,6 +13,7 @@ farmer/landowner; general and equation questions as a researcher.
 Run from the repo root (needs PURDUE_GENAI_KEY and the vector store):
   python -m evaluation.qa.run_qa                       # dev set, all setups
   python -m evaluation.qa.run_qa --questions evaluation/qa/test_questions.jsonl --label test
+  python -m evaluation.qa.run_qa --questions evaluation/qa/external.jsonl --label external
   python -m evaluation.qa.run_qa --setups app --limit 3   # quick smoke test
 Rows already saved are skipped, so a crash or a rerun never repeats work.
 """
@@ -45,7 +46,8 @@ RESEARCHER_PROFILE = {
 
 
 def profile_for(item):
-    return FARMER_PROFILE if item.get("kind") in ("concept", "out_of_scope") else RESEARCHER_PROFILE
+    farmer_kinds = ("concept", "out_of_scope", "external_concept", "external_not_in_library")
+    return FARMER_PROFILE if item.get("kind") in farmer_kinds else RESEARCHER_PROFILE
 
 
 def _real_deps():

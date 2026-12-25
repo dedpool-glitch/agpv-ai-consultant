@@ -32,6 +32,8 @@ import random
 import time
 import traceback
 import zlib
+import hashlib
+from pathlib import Path
 
 from evaluation.config import CONFIG
 from evaluation.metrics import compute_all
@@ -50,7 +52,13 @@ PROFILE = {"user_type": "Farmer/Landowner",
 SITE_FIXED = {"albedo": DEFAULT_ALBEDO, "gs_height": 0.0}
 DESIGN_FIELDS = ("array_config", "tilt", "azimuth", "albedo", "pitch", "gs_height", "array_elevation")
 LLM_SETUPS = {"llm_only", "llm_rag", "consultant", "consultant_check"}
-DETERMINISTIC = {"search_only"}   # one run is enough; repeats would be identical
+DETERMINISTIC = {"search_only"}
+RULES_FILE = Path(__file__).resolve().parents[1] / "llm" / "project_rules.md"
+
+
+def rules_version():
+    """Short hash of the prompt rules, stored with every row (rules change over time)."""
+    return hashlib.sha256(RULES_FILE.read_bytes()).hexdigest()[:10]   # one run is enough; repeats would be identical
 
 
 def load_farms():
@@ -103,7 +111,7 @@ def run_setup(setup, farm, repeat, api_key=None, simulate_fn=simulate, recommend
     """One (farm, setup, repeat). Returns the row to store (never raises)."""
     started = time.perf_counter()
     row = {"farm_id": farm["farm_id"], "setup": setup, "repeat": repeat,
-           "threshold": CONFIG.crop_threshold, "design": None, "llm_params": None,
+           "threshold": CONFIG.crop_threshold, "rules_version": rules_version(), "design": None, "llm_params": None,
            "metrics": None, "passes": False, "errors": [], "reasons": None,
            "citations": None, "n_rounds": None, "gen_seconds": None}
     try:
@@ -140,7 +148,7 @@ def run_setup(setup, farm, repeat, api_key=None, simulate_fn=simulate, recommend
                 m, run = evaluate_design(farm, params, simulate_fn)
                 return {**m, "cached": run.get("cached", False)}
             out = search_fn(evaluate, threshold=CONFIG.crop_threshold,
-                            array_elevation=DEFAULT_ELEVATION_M)
+                            latitude=farm["lat"])
             row["n_rounds"] = len(out["runs"])
             if not out.get("best"):
                 return {**row, "seconds": round(time.perf_counter() - started, 1)}
